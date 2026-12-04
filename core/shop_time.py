@@ -1,20 +1,30 @@
 """The shop's own time zone: which one it is, and the choices Settings offers.
 
-The zone is picked in Settings > Company. Until it has been picked there, it is
-TIMEZONE from .env, so an install that predates the setting keeps the zone it had.
+The zone lives in the database and is changed in Settings > Company. TIMEZONE in .env
+is only where it starts: the update that added the setting copied it in for existing
+shops, and a new install's first settings row does the same. One place, and it goes
+with the backup, so a restore onto another server can't move the shop.
 
 ⚠ Nothing in MB may ask "what is today?" with `timezone.now().date()` (that is the
 date in London) or `date.today()` (that is .env's zone, not the one picked in
 Settings). Use `timezone.localdate()`, and `timezone.localdate(stamp)` for the day a
 stored time fell on. Both follow whatever zone is active, and two places make it
 active: ShopTimeZoneMiddleware for every page, ShopTimeCommand for every timer job.
+
+The server has a clock of its own, which Linux's logs, the shell scripts and the backup
+schedule go by. The installer sets it to the shop's zone and clock_mismatch() speaks up
+when the two differ, so that nobody has to convert times to read a log.
 """
 import logging
+import os
+import time
 import zoneinfo
-from datetime import datetime, timezone as dt_timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone as dt_timezone
 from functools import lru_cache
 from pathlib import Path
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from django.utils.dateformat import format as date_format
@@ -47,6 +57,10 @@ def _load(name):
         return None
 
 
+def default_time_zone():
+    return settings.TIME_ZONE
+
+
 def validate_time_zone(value):
     if value and _load(value) is None:
         raise ValidationError('"%(value)s" is not a time zone this server knows.',
@@ -75,6 +89,21 @@ def shop_timezone():
     return zone
 
 
+@contextmanager
+def on_shop_time():
+    """Run on the shop's clock: Django's dates and times, and the process clock that the
+    app log and gunicorn's log stamp their lines with. Django points that second one at
+    .env's TIMEZONE at startup, so a zone changed in Settings has to move it too. It is
+    left there afterwards on purpose: a line logged between requests belongs to the same
+    shop."""
+    zone = shop_timezone()
+    if os.environ.get('TZ') != str(zone):
+        os.environ['TZ'] = str(zone)
+        time.tzset()
+    with timezone.override(zone):
+        yield
+
+
 def server_timezone():
     """The zone of the server's own clock, which the shell scripts stamp with.
 
@@ -86,6 +115,20 @@ def server_timezone():
     except (OSError, ValueError):
         # No /etc/localtime means the system clock runs on UTC.
         return zoneinfo.ZoneInfo('UTC')
+
+
+def clock_mismatch():
+    """None when the server's clock keeps the shop's time. Otherwise what it reads now
+    and the command that puts it right. Compares the hours through a whole year, not the
+    names: Tijuana and Los Angeles agree, Phoenix and Denver only do in winter."""
+    shop, server, now = shop_timezone(), server_timezone(), timezone.now()
+    weeks = (now + timedelta(weeks=n) for n in range(53))
+    if all(w.astimezone(shop).utcoffset() == w.astimezone(server).utcoffset() for w in weeks):
+        return None
+    there = now.astimezone(server)
+    return {'reads': f'{date_format(there, "g:i A")} {there.tzname()}',
+            'shop_reads': date_format(now.astimezone(shop), 'g:i A'),
+            'command': f'sudo timedatectl set-timezone {shop}'}
 
 
 def stored_time(value):

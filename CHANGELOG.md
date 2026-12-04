@@ -12,13 +12,16 @@ the Unreleased entries move under that version and prod gets a single update.
 
 ### Added
 
-- Time zone setting in Settings > Company. An existing shop keeps the zone it has; a new install starts with the server's instead of always Pacific.
+- Time zone setting in Settings > Company. An existing shop keeps the zone it has.
+- The installer asks for the shop's time zone and sets the server's clock to it. It used to write Pacific for everyone.
+- Settings warns when the server's clock is not on the shop's time, with the command that fixes it.
 
 ### Fixed
 
 - Paid dates, invoiced dates, Reports, exports, mileage and days open use the shop's own day. From late afternoon Pacific they were already on tomorrow, so an evening payment could count in the wrong month.
-- A record's History, and the last backup, update and restore times, show the shop's time instead of UTC.
+- A record's History, MB's log, and the last backup, update and restore times show the shop's time.
 - The restore list reads backup times by the server's clock, so they are right when it differs from the shop's time zone.
+- "Keep newest N" never deletes the backup it just made, even if the server's clock was set back.
 
 ## v0.19.0 — 2026-11-08
 

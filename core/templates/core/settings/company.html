@@ -1,4 +1,5 @@
 {% load mb_tabler %}
+{% include 'core/settings/_clock_mismatch.html' %}
 <form method="post" enctype="multipart/form-data" class="card">
     {% csrf_token %}<input type="hidden" name="tab" value="company">
     <div class="card-header"><div><h3 class="card-title">Company information</h3><div class="card-subtitle">Appears on repair reports and in the sidebar.</div></div></div>

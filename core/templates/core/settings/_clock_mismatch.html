@@ -1,0 +1,8 @@
+{% if clock_mismatch %}
+<div class="alert alert-warning d-block">
+    <div class="fw-medium">This server's clock is not on your shop's time.</div>
+    <div>It reads {{ clock_mismatch.reads }}. Your shop's time is {{ clock_mismatch.shop_reads }}. Scheduled backups and the server's logs go by the server's clock, so they will be off until it matches. To fix it, run this on the server:</div>
+    <pre class="my-2 small">{{ clock_mismatch.command }}</pre>
+    <div class="small">Backups and log lines from before the change keep the old times.</div>
+</div>
+{% endif %}

@@ -154,10 +154,12 @@ ship_and_prune(){  # $1=label $2=remote $3=mode $4=value
         "$RCLONE_BIN" --config "$RCLONE_CONF" delete --min-age "${value}d" \
             --include 'mb-backup-*.tar.gz' "$remote" 2>/dev/null || true
     else
-        # Keep newest N: list newest-first, delete the rest.
+        # Keep newest N: this one, then the newest N-1 of the others by name. This one is
+        # set aside first because names carry the server's clock: set that clock back (UTC
+        # to Pacific is 8 hours) and the newest backup sorts as an old one.
         "$RCLONE_BIN" --config "$RCLONE_CONF" lsf --files-only --include 'mb-backup-*.tar.gz' \
-            "$remote" 2>/dev/null | sort -r \
-            | tail -n +$((value+1)) \
+            "$remote" 2>/dev/null | { grep -vxF "$(basename "$ARCHIVE")" || true; } | sort -r \
+            | tail -n +"$value" \
             | while read -r old; do
                 "$RCLONE_BIN" --config "$RCLONE_CONF" deletefile "$remote/$old" 2>/dev/null || true
               done

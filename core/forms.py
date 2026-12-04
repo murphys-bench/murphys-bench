@@ -690,7 +690,7 @@ class CompanySettingsForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # Show the zone in force, which is .env's until one is picked here.
+        # The zone in force, which is not the saved one if this server doesn't know that.
         current = str(shop_timezone())
         self.fields['time_zone'].choices = time_zone_choices(current)
         self.initial['time_zone'] = current

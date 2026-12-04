@@ -24,6 +24,7 @@ from django.utils import timezone
 from django.utils.html import escape
 from two_factor.views import SetupView as TwoFactorSetupView
 from .middleware import mfa_setup_is_mandatory
+from .shop_time import clock_mismatch
 from .models import (
     FollowUp,
     WorkOrder, WorkOrderNote, WorkOrderItem, Client, Device, Mileage, ChecklistItem,
@@ -8194,6 +8195,7 @@ class SettingsView(SettingsAdminMixin, View):
         ctx = {
             'settings': site,
             'active_tab': active_tab,
+            'clock_mismatch': clock_mismatch(),
             'tabs': SETTINGS_NAV_TABS,
             'tab_groups': _grouped_settings_nav(active_tab),
             'forms': forms_map,
@@ -8317,6 +8319,7 @@ class SettingsView(SettingsAdminMixin, View):
         ctx = {
             'settings': site,
             'active_tab': active_tab,
+            'clock_mismatch': clock_mismatch(),
             'tabs': SETTINGS_NAV_TABS,
             'tab_groups': _grouped_settings_nav(active_tab),
             'forms': forms_map,

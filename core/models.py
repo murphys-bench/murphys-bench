@@ -10,7 +10,7 @@ from django.conf import settings as django_settings
 from django.core.files.storage import FileSystemStorage
 import os
 
-from .shop_time import validate_time_zone
+from .shop_time import default_time_zone, validate_time_zone
 
 
 def attachment_upload_path(instance, filename):
@@ -2603,8 +2603,8 @@ class SiteSettings(models.Model):
     company_phone = models.CharField(max_length=50, blank=True, default='')
     company_email = models.EmailField(blank=True, default='')
     time_zone = models.CharField(
-        max_length=64, blank=True, default='', validators=[validate_time_zone],
-        help_text='The zone MB works out dates and times in. Blank = TIMEZONE from .env.',
+        max_length=64, default=default_time_zone, validators=[validate_time_zone],
+        help_text='The zone MB works out dates and times in, e.g. America/Los_Angeles.',
     )
     company_logo = models.ImageField(
         upload_to='company/', blank=True, null=True,

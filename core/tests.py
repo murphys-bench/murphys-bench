@@ -23113,11 +23113,11 @@ def test_the_zone_picked_in_settings_beats_the_one_in_env(client, admin_user, at
 @pytest.mark.django_db
 @pytest.mark.parametrize('zone', ['America/Los_Angeles', 'America/Chicago', 'Etc/UTC', 'UTC'])
 def test_an_existing_shop_keeps_its_zone(client, admin_user, settings, zone):
-    """Before anything is picked, Settings shows .env's zone, and saving the page for
-    some other reason (a new phone number) leaves the shop on it."""
+    """A shop starts on .env's zone, saved in MB, and saving the Company page for some
+    other reason (a new phone number) leaves it there."""
     settings.TIME_ZONE = zone
     client.force_login(admin_user)
-    assert SiteSettings.get().time_zone == ''
+    assert SiteSettings.get().time_zone == zone
     page = client.get(reverse('core:settings') + '?tab=company')
     field = page.context['forms']['company']['time_zone']
     assert field.value() == zone
@@ -23294,6 +23294,31 @@ def test_no_code_asks_for_the_date_in_london():
     assert hits == []
 
 
+def _installer(tmp_path, timedatectl, etc_timezone='', localtime='', noinput=1, typed='', sudo='return 0'):
+    """Run install.sh's own time zone functions against a pretend server."""
+    import subprocess
+    import sys
+    src = (_repo_root() / 'scripts' / 'install.sh').read_text()
+    functions = src[src.index('valid_timezone() {'):src.index('# 5) .env')]
+    (tmp_path / 'python').unlink(missing_ok=True)
+    (tmp_path / 'python').symlink_to(sys.executable)
+
+    def answers(value):
+        return f"printf '%s\\n' '{value}'" if value else 'return 1'
+    script = (
+        'set -euo pipefail\n' f'VENV={tmp_path}\nNOINPUT={noinput}\n'
+        'log() { echo "LOG $*"; }\n'
+        f'timedatectl() {{ {answers(timedatectl)}; }}\n'
+        # The menu is a heredoc through cat, so only /etc/timezone is pretend.
+        f'cat() {{ if [ "${{1:-}}" = /etc/timezone ]; then {answers(etc_timezone)}; else command cat "$@"; fi; }}\n'
+        f'readlink() {{ {answers(localtime)}; }}\n'
+        f'sudo() {{ echo "SUDO $*"; {sudo}; }}\n'
+        + functions + 'choose_timezone\nset_server_clock\necho "TIMEZONE=${SHOP_TZ}"\n')
+    run = subprocess.run(['bash', '-c', script], input=typed, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    return run.stdout
+
+
 @pytest.mark.parametrize('timedatectl, etc_timezone, localtime, expected', [
     ('America/Chicago', 'America/Denver', '', 'America/Chicago'),
     ('', 'America/Denver', '', 'America/Denver'),                       # no systemd
@@ -23301,21 +23326,122 @@ def test_no_code_asks_for_the_date_in_london():
     ('', '', '', 'UTC'),                                                # nothing to go on
     ('n/a', 'America', '/etc/localtime', 'UTC'),                        # nothing usable
 ])
-def test_installer_starts_a_shop_in_the_servers_zone(tmp_path, timedatectl, etc_timezone, localtime, expected):
+def test_unattended_install_keeps_the_servers_zone(tmp_path, timedatectl, etc_timezone, localtime, expected):
     """Every new install used to be written as Pacific."""
-    import subprocess
-    import sys
+    out = _installer(tmp_path, timedatectl, etc_timezone, localtime)
+    assert out == f'TIMEZONE={expected}\n', 'no question, and the clock is left alone'
     src = (_repo_root() / 'scripts' / 'install.sh').read_text()
-    start = src.index('detect_timezone() {')
-    function = src[start:src.index('\n}\n', start) + 3]
-    (tmp_path / 'python').symlink_to(sys.executable)
+    assert '\nTIMEZONE=${SHOP_TZ}\n' in src and 'TIMEZONE=America' not in src
 
-    def stub(name, answer):
-        body = f"printf '%s\\n' '{answer}'" if answer else 'return 1'
-        return f'{name}() {{ {body}; }}\n'
-    script = ('set -euo pipefail\n' + f'VENV={tmp_path}\n' + stub('timedatectl', timedatectl)
-              + stub('cat', etc_timezone) + stub('readlink', localtime) + function
-              + 'ENV_TZ="$(detect_timezone)"\necho "TIMEZONE=${ENV_TZ}"\n')
-    run = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
-    assert (run.returncode, run.stdout) == (0, f'TIMEZONE={expected}\n'), run.stderr
-    assert 'TIMEZONE=${ENV_TZ}' in src and 'TIMEZONE=America' not in src
+
+@pytest.mark.parametrize('typed, expected', [
+    ('5\n', 'America/Los_Angeles'), ('4\n', 'America/Phoenix'), ('Europe/London\n', 'Europe/London'),
+    ('\n', 'Etc/UTC'), ('', 'Etc/UTC'),                                 # Enter; stdin closed
+    ('Pacific\n8\nAmerica\n1\n', 'America/New_York'),                  # three bad answers first
+])
+def test_installer_asks_and_sets_the_servers_clock(tmp_path, typed, expected):
+    out = _installer(tmp_path, 'Etc/UTC', noinput=0, typed=typed)
+    assert out.endswith(f'TIMEZONE={expected}\n')
+    assert out.count('is not a time zone this server knows') == max(typed.count('\n') - 1, 0)
+    changed = f'SUDO timedatectl set-timezone {expected}\n' in out
+    assert changed == (expected != 'Etc/UTC')
+
+
+def test_install_goes_on_when_the_clock_cannot_be_set(tmp_path):
+    out = _installer(tmp_path, 'Etc/UTC', noinput=0, typed='5\n', sudo='return 1')
+    assert 'WARNING' in out and 'sudo timedatectl set-timezone America/Los_Angeles' in out
+    assert out.endswith('TIMEZONE=America/Los_Angeles\n')
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_update_copies_an_existing_shops_zone_into_mb(settings):
+    from django.db import connection
+    from django.db.migrations.executor import MigrationExecutor
+    before, after = ('core', '0122_inbound_retry_copy'), ('core', '0123_shop_time_zone')
+    settings.TIME_ZONE = 'America/Denver'
+    try:
+        executor = MigrationExecutor(connection)
+        executor.migrate([before])
+        old = executor.loader.project_state([before]).apps.get_model('core', 'SiteSettings')
+        old.objects.update_or_create(pk=1, defaults={'company_name': 'Acme Repair'})
+    finally:
+        executor = MigrationExecutor(connection)
+        executor.migrate([after])
+    settings.TIME_ZONE = 'UTC'                   # later, or on another server: .env no longer counts
+    site = SiteSettings.get()
+    assert (site.company_name, site.time_zone) == ('Acme Repair', 'America/Denver')
+
+
+@pytest.mark.django_db
+def test_the_logs_follow_the_zone_set_in_mb(client, admin_user, pacific):
+    """The app log and gunicorn's log stamp their lines with the process clock."""
+    import time
+    from io import StringIO
+    from django.core.management import call_command
+    _pick_zone('Asia/Tokyo')
+    client.get(reverse('core:settings'))
+    assert time.strftime('%z') == '+0900'
+    record = logging.LogRecord('core', logging.INFO, '', 0, 'x', None, None)
+    record.created = 1796351400.0                # 2026-12-04 02:30 UTC
+    assert logging.Formatter('{asctime}', style='{').format(record).startswith('2026-12-04 11:30:00')
+    _pick_zone('America/Los_Angeles')
+    call_command('check_sla_overdue', stdout=StringIO())
+    assert logging.Formatter('{asctime}', style='{').format(record).startswith('2026-12-03 18:30:00')
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('shop, server, warns', [
+    ('America/Los_Angeles', 'America/Los_Angeles', False),
+    ('America/Los_Angeles', 'America/Tijuana', False),    # another name, the same hours
+    ('America/Los_Angeles', 'Etc/UTC', True),
+    ('America/Denver', 'America/Phoenix', True),            # the same only in winter
+])
+def test_settings_warns_when_the_server_is_on_other_time(
+        client, admin_user, monkeypatch, at, pacific, shop, server, warns):
+    from zoneinfo import ZoneInfo
+    at('2026-12-04T02:30')
+    _pick_zone(shop)
+    monkeypatch.setattr('core.shop_time.server_timezone', lambda: ZoneInfo(server))
+    client.force_login(admin_user)
+    for tab in ('company', 'maintenance'):
+        body = client.get(reverse('core:settings') + f'?tab={tab}').content.decode()
+        assert (f'sudo timedatectl set-timezone {shop}' in body) == warns, tab
+    if server == 'Etc/UTC':
+        assert "It reads 2:30 AM UTC. Your shop's time is 6:30 PM." in body
+
+
+@pytest.mark.parametrize('keep, left', [
+    (1, ['mb-backup-20261203-190000.tar.gz']),
+    (2, ['mb-backup-20261203-190000.tar.gz', 'mb-backup-20261204-020000.tar.gz']),
+    (9, ['mb-backup-20261202-020000.tar.gz', 'mb-backup-20261203-020000.tar.gz',
+         'mb-backup-20261203-190000.tar.gz', 'mb-backup-20261204-020000.tar.gz']),
+])
+def test_pruning_keeps_the_backup_just_made_after_the_clock_goes_back(tmp_path, keep, left):
+    """Names carry the server's clock. Move it from UTC to Pacific and tonight's backup is
+    named 8 hours earlier than it would have been, so by name an older one looks newer."""
+    import subprocess
+    src = (_repo_root() / 'scripts' / 'mb_backup.sh').read_text()
+    start = src.index('ship_and_prune(){')
+    function = src[start:src.index('\n}\n', start) + 3]
+    share = tmp_path / 'share'
+    share.mkdir()
+    for stamp in ('20261202-020000', '20261203-020000', '20261204-020000'):
+        (share / f'mb-backup-{stamp}.tar.gz').write_text('old')
+    (tmp_path / 'mb-backup-20261203-190000.tar.gz').write_text('just made')
+    rclone = tmp_path / 'rclone'
+    rclone.write_text('#!/usr/bin/env bash\nshift 2\ncase "$1" in\n copy) cp "$2" "$3" ;;\n'
+                      ' lsf) ls "${@: -1}" ;;\n deletefile) rm "$2" ;;\nesac\n')
+    rclone.chmod(0o755)
+    (tmp_path / 'conf').write_text('')
+    run = subprocess.run(['bash', '-c', (
+        'set -euo pipefail\nlog() { echo "$*"; }\nfail() { echo "FAIL $*"; exit 1; }\n'
+        f'RCLONE_BIN={rclone}\nRCLONE_CONF={tmp_path}/conf\n'
+        f'ARCHIVE={tmp_path}/mb-backup-20261203-190000.tar.gz\n'
+        + function + f'ship_and_prune onsite {share} count {keep}\n')], capture_output=True, text=True)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert sorted(p.name for p in share.iterdir()) == left
+    # The very first backup: nothing else on the share, and that is not an error.
+    for p in share.iterdir():
+        p.unlink()
+    assert subprocess.run(run.args, capture_output=True).returncode == 0
+    assert [p.name for p in share.iterdir()] == ['mb-backup-20261203-190000.tar.gz']

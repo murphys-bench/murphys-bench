@@ -170,7 +170,7 @@ AUTH_USER_MODEL = 'core.User'
 # Internationalization
 LANGUAGE_CODE = 'en-us'
 
-# The STARTING zone. Once one is picked in Settings > Company, that one wins
+# Only where a shop STARTS. The zone in use is in the database, set in Settings > Company
 # (core/shop_time.py).
 TIME_ZONE = config('TIMEZONE', default='America/Los_Angeles')
 
