@@ -11,11 +11,13 @@ active: ShopTimeZoneMiddleware for every page, ShopTimeCommand for every timer j
 """
 import logging
 import zoneinfo
+from datetime import datetime, timezone as dt_timezone
 from functools import lru_cache
 from pathlib import Path
 
 from django.core.exceptions import ValidationError
 from django.utils import timezone
+from django.utils.dateformat import format as date_format
 
 log = logging.getLogger('core')
 
@@ -84,6 +86,21 @@ def server_timezone():
     except (OSError, ValueError):
         # No /etc/localtime means the system clock runs on UTC.
         return zoneinfo.ZoneInfo('UTC')
+
+
+def stored_time(value):
+    """A time that was stored as UTC TEXT, as the shop reads it: 'Dec 3, 2026 6:30 PM'.
+
+    The change history and the backup, update and restore status files keep times as
+    text, so the template date filter can't convert them. Anything that isn't a time
+    ('None', '', a hand-edited file) comes back unchanged."""
+    try:
+        stamp = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return value
+    if timezone.is_naive(stamp):
+        stamp = stamp.replace(tzinfo=dt_timezone.utc)
+    return date_format(timezone.localtime(stamp), 'M j, Y g:i A')
 
 
 def time_zone_choices(current=None):

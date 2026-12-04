@@ -93,13 +93,19 @@ def _audit_entries(obj):
     keys like 'items' that shadow dict.items().
     """
     from auditlog.models import LogEntry
+    from django.db.models import DateTimeField
+    from .shop_time import stored_time
     entries = LogEntry.objects.get_for_object(obj).select_related('actor')[:50]
+    # By the field's type, never by how the text looks: a subject can look like a time.
+    time_fields = {f.name for f in obj._meta.get_fields() if isinstance(f, DateTimeField)}
     result = []
     for entry in entries:
         changes = []
         for field, values in (entry.changes or {}).items():
             old_val = values[0] if len(values) > 0 else ''
             new_val = values[1] if len(values) > 1 else ''
+            if field in time_fields:
+                old_val, new_val = stored_time(old_val), stored_time(new_val)
             changes.append({'field': field, 'old': old_val, 'new': new_val})
         result.append({'entry': entry, 'changes': changes})
     return result

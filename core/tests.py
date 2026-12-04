@@ -23224,6 +23224,52 @@ def test_backup_times_are_read_on_the_servers_clock(monkeypatch):
                 datetime(2026, 12, 3, 7, 0, tzinfo=dt_timezone.utc)
 
 
+@pytest.mark.django_db
+def test_history_shows_the_shops_time(client, admin_user, client_obj, at, pacific):
+    """The change log keeps times as UTC text, and History printed that text as it was."""
+    due = at('2026-12-04T02:30')
+    ticket = Ticket.objects.create(client=client_obj, subject='2026-12-04 02:30:00', description='D')
+    ticket.due_at = due
+    ticket.save()
+    wo = WorkOrder.objects.create(client=client_obj)
+    wo.completed_date = due
+    wo.save()
+    client.force_login(admin_user)
+    for url, key, field in ((reverse('core:ticket_detail', args=[ticket.pk]), 'ticket_audit', 'due_at'),
+                            (reverse('core:work_order_detail', args=[wo.pk]), 'wo_audit', 'completed_date')):
+        page = client.get(url)
+        changes = [c for item in page.context[key] for c in item['changes']]
+        assert 'Dec 3, 2026 6:30 PM' in [c['new'] for c in changes if c['field'] == field]
+        assert 'Dec 3, 2026 6:30 PM' in page.content.decode()
+        if key == 'ticket_audit':                # text that only looks like a time is left alone
+            assert '2026-12-04 02:30:00' in [c['new'] for c in changes if c['field'] == 'subject']
+    _pick_zone('Asia/Tokyo')
+    assert 'Dec 4, 2026 11:30 AM' in client.get(url).content.decode()
+
+
+@pytest.mark.parametrize('stored, shown', [
+    ('2026-12-04 02:30:00.512418', 'Dec 3, 2026 6:30 PM'),          # change log
+    ('2026-12-04T02:30:00.512418+00:00', 'Dec 3, 2026 6:30 PM'),    # status files
+    ('2026-07-04T02:30:00+00:00', 'Jul 3, 2026 7:30 PM'),           # daylight saving
+    ('None', 'None'), ('', ''), (None, None), ('yesterday', 'yesterday'),
+])
+def test_stored_times_read_on_the_shops_clock(pacific, stored, shown):
+    from core.shop_time import stored_time
+    assert stored_time(stored) == shown
+
+
+@pytest.mark.parametrize('name, key, state', [
+    ('backup', 'finished_at', 'succeeded'), ('backup', 'finished_at', 'failed'),
+    ('update', 'finished_at', 'succeeded'), ('update', 'finished_at', 'failed'),
+    ('restore', 'at', 'succeeded'), ('restore', 'at', 'failed'),
+])
+def test_maintenance_statuses_show_the_shops_time(pacific, name, key, state):
+    from django.template.loader import render_to_string
+    body = render_to_string(f'core/partials/{name}_status.html', {
+        f'{name}_status': {'state': state, key: '2026-12-04T02:30:00+00:00'}})
+    assert 'Dec 3, 2026 6:30 PM' in body and 'UTC' not in body
+
+
 def test_server_clock_is_utc_when_the_server_names_no_zone(monkeypatch, tmp_path):
     from datetime import datetime, timedelta
     from core import shop_time
