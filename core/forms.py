@@ -2,6 +2,7 @@ from django import forms
 from django.core.files.uploadedfile import UploadedFile
 from django.urls import reverse
 from .models import WorkOrder, Client, Contact, ContactPhone, Device, Ticket, RepairType, HelpTopic, SLAPlan, KBCategory, KBArticle, Mileage, SiteSettings, Prospect, Estimate, DeviceType, Contract, SendingAddress
+from .shop_time import shop_timezone, time_zone_choices
 
 
 MAX_LOGO_DIMENSION = 2000  # px on either side — generous; we display-fit anything under this
@@ -685,9 +686,22 @@ _SS_SELECT = 'px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outlin
 
 
 class CompanySettingsForm(forms.ModelForm):
+    time_zone = forms.ChoiceField(required=False, label='Time zone')
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Show the zone in force, which is .env's until one is picked here.
+        current = str(shop_timezone())
+        self.fields['time_zone'].choices = time_zone_choices(current)
+        self.initial['time_zone'] = current
+
+    def clean_time_zone(self):
+        # The list has no blank row, so an empty value means the field wasn't sent.
+        return self.cleaned_data.get('time_zone') or self.instance.time_zone
+
     class Meta:
         model = SiteSettings
-        fields = ['company_name', 'company_address_line1', 'company_address_line2', 'company_phone', 'company_email', 'company_logo']
+        fields = ['company_name', 'company_address_line1', 'company_address_line2', 'company_phone', 'company_email', 'time_zone', 'company_logo']
         widgets = {
             'company_name': forms.TextInput(attrs={'class': _SS_INPUT}),
             'company_address_line1': forms.TextInput(attrs={'class': _SS_INPUT, 'placeholder': '235 Coolidge St.'}),

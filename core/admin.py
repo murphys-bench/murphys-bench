@@ -334,7 +334,7 @@ class SiteSettingsAdmin(admin.ModelAdmin):
         return super().formfield_for_dbfield(db_field, request, **kwargs)
     fieldsets = (
         ('Company Info', {
-            'fields': ('company_name', 'company_address_line1', 'company_address_line2', 'company_phone', 'company_email', 'company_logo'),
+            'fields': ('company_name', 'company_address_line1', 'company_address_line2', 'company_phone', 'company_email', 'time_zone', 'company_logo'),
             'description': 'Appears on repair reports and the nav bar.',
         }),
         ('Outbound Email', {

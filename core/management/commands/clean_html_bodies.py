@@ -16,9 +16,9 @@ Pass --apply to write the changes.
 
 import re
 
-from django.core.management.base import BaseCommand
 from django.db import transaction
 
+from core.management.base import ShopTimeCommand
 from core.management.commands.fetch_inbound_email import _html_to_text
 from core.models import Ticket, TicketReply
 
@@ -34,7 +34,7 @@ def _looks_like_html(text):
     return bool(text) and bool(_HTML_TAG_RE.search(text))
 
 
-class Command(BaseCommand):
+class Command(ShopTimeCommand):
     help = 'Convert already-stored raw-HTML ticket descriptions/replies to plain text.'
 
     def add_arguments(self, parser):

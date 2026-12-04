@@ -21,7 +21,7 @@
                     <div class="col-md-2"><label class="form-label">Value</label>{{ forms.backups.backup_onsite_retention_value|tabler_input }}</div>
                     <div class="col-md-6 form-hint align-self-end">Copies, or days.</div>
                     <div class="col-md-6"><label class="form-label">Schedule, days</label>{{ forms.backups.backup_onsite_schedule_days|tabler_input }}<div class="form-hint"><code>daily</code>, or weekdays like <code>mon,tue,wed,thu,fri</code>.</div></div>
-                    <div class="col-md-6"><label class="form-label">Schedule, times</label>{{ forms.backups.backup_onsite_schedule_times|tabler_input }}<div class="form-hint">One or more <code>HH:MM</code>, e.g. <code>06:00,18:00</code>. Runs within about 5 minutes.</div></div>
+                    <div class="col-md-6"><label class="form-label">Schedule, times</label>{{ forms.backups.backup_onsite_schedule_times|tabler_input }}<div class="form-hint">One or more <code>HH:MM</code>, e.g. <code>06:00,18:00</code>. By the server's own clock, within about 5 minutes.</div></div>
                 </div>
             </div>
             <div class="card-footer d-flex align-items-center gap-2"><button type="submit" formaction="{% url 'core:backup_test' 'onsite' %}" class="btn">Test onsite</button><span class="text-secondary small">Save first, then test.</span></div>
@@ -40,7 +40,7 @@
                     <div class="col-md-2"><label class="form-label">Value</label>{{ forms.backups.backup_offsite_retention_value|tabler_input }}</div>
                     <div class="col-md-6 form-hint align-self-end">Copies, or days.</div>
                     <div class="col-md-6"><label class="form-label">Schedule, days</label>{{ forms.backups.backup_offsite_schedule_days|tabler_input }}<div class="form-hint"><code>daily</code>, or weekdays like <code>mon,wed,fri</code>.</div></div>
-                    <div class="col-md-6"><label class="form-label">Schedule, times</label>{{ forms.backups.backup_offsite_schedule_times|tabler_input }}<div class="form-hint">One or more <code>HH:MM</code>, e.g. <code>02:00</code>.</div></div>
+                    <div class="col-md-6"><label class="form-label">Schedule, times</label>{{ forms.backups.backup_offsite_schedule_times|tabler_input }}<div class="form-hint">One or more <code>HH:MM</code>, e.g. <code>02:00</code>. By the server's own clock.</div></div>
                 </div>
             </div>
             <div class="card-footer d-flex align-items-center gap-2"><button type="submit" formaction="{% url 'core:backup_test' 'offsite' %}" class="btn">Test offsite</button><span class="text-secondary small">Save first, then test.</span></div>

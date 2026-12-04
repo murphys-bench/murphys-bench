@@ -1,0 +1,105 @@
+"""The shop's own time zone: which one it is, and the choices Settings offers.
+
+The zone is picked in Settings > Company. Until it has been picked there, it is
+TIMEZONE from .env, so an install that predates the setting keeps the zone it had.
+
+⚠ Nothing in MB may ask "what is today?" with `timezone.now().date()` (that is the
+date in London) or `date.today()` (that is .env's zone, not the one picked in
+Settings). Use `timezone.localdate()`, and `timezone.localdate(stamp)` for the day a
+stored time fell on. Both follow whatever zone is active, and two places make it
+active: ShopTimeZoneMiddleware for every page, ShopTimeCommand for every timer job.
+"""
+import logging
+import zoneinfo
+from functools import lru_cache
+from pathlib import Path
+
+from django.core.exceptions import ValidationError
+from django.utils import timezone
+
+log = logging.getLogger('core')
+
+# Plain names for the zones a US shop knows by name rather than by city.
+US_ZONES = (
+    ('America/New_York', 'Eastern (New York)'),
+    ('America/Chicago', 'Central (Chicago)'),
+    ('America/Denver', 'Mountain (Denver)'),
+    ('America/Phoenix', 'Arizona (Phoenix, no daylight saving)'),
+    ('America/Los_Angeles', 'Pacific (Los Angeles)'),
+    ('America/Anchorage', 'Alaska (Anchorage)'),
+    ('Pacific/Honolulu', 'Hawaii (Honolulu)'),
+)
+
+_REGIONS = ('Africa', 'America', 'Antarctica', 'Arctic', 'Asia', 'Atlantic',
+            'Australia', 'Europe', 'Indian', 'Pacific')
+
+LOCALTIME = Path('/etc/localtime')
+
+
+def _load(name):
+    """The zone called `name`, or None if this server has no such zone."""
+    try:
+        return zoneinfo.ZoneInfo(name)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError):
+        # ValueError: not a zone name at all ('../x'). OSError: a folder ('America').
+        return None
+
+
+def validate_time_zone(value):
+    if value and _load(value) is None:
+        raise ValidationError('"%(value)s" is not a time zone this server knows.',
+                              params={'value': value})
+
+
+@lru_cache(maxsize=32)
+def _warn_unknown(name, fallback):
+    """Once per process and name, not once per page."""
+    log.error('The time zone saved in Settings (%s) is not one this server knows. Using %s '
+              'instead. Pick it again in Settings > Company.', name, fallback)
+
+
+def shop_timezone():
+    """The zone the shop works in. Never raises over a bad saved name: a restore onto
+    a server with a different zone list must not take every page down with it."""
+    from .models import SiteSettings
+    name = SiteSettings.objects.filter(pk=1).values_list('time_zone', flat=True).first()
+    fallback = timezone.get_default_timezone()
+    if not name:
+        return fallback
+    zone = _load(name)
+    if zone is None:
+        _warn_unknown(name, str(fallback))
+        return fallback
+    return zone
+
+
+def server_timezone():
+    """The zone of the server's own clock, which the shell scripts stamp with.
+
+    Not the same question as shop_timezone(), and Python's idea of local time can't
+    answer it either: Django points the whole process at .env's TIMEZONE at startup."""
+    try:
+        with LOCALTIME.open('rb') as fh:
+            return zoneinfo.ZoneInfo.from_file(fh)
+    except (OSError, ValueError):
+        # No /etc/localtime means the system clock runs on UTC.
+        return zoneinfo.ZoneInfo('UTC')
+
+
+def time_zone_choices(current=None):
+    """Grouped choices for the Settings list: US zones by name, then the world by
+    region. `current` is always offered, even a name the groups leave out (Etc/UTC,
+    US/Pacific), so opening and saving the page can't change the zone by accident."""
+    us = dict(US_ZONES)
+    regions = {region: [] for region in _REGIONS}
+    for name in sorted(zoneinfo.available_timezones()):
+        region, _, place = name.partition('/')
+        if place and region in regions and name not in us:
+            regions[region].append((name, place.replace('_', ' ')))
+    groups = [('United States', list(US_ZONES))]
+    groups += [(region, zones) for region, zones in regions.items() if zones]
+    other = [('UTC', 'UTC')]
+    listed = {name for _, zones in groups for name, _ in zones} | {'UTC'}
+    if current and current not in listed:
+        other.append((current, current))
+    return groups + [('Other', other)]

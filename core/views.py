@@ -788,8 +788,8 @@ def _wo_record_context(request, wo):
     from django.utils import timezone
     context = {}
     # Days open
-    end = wo.completed_date.date() if wo.completed_date else timezone.now().date()
-    context['days_open'] = (end - wo.created_at.date()).days
+    end = timezone.localdate(wo.completed_date) if wo.completed_date else timezone.localdate()
+    context['days_open'] = (end - timezone.localdate(wo.created_at)).days
     context['wo_audit'] = _audit_entries(wo)
     ct = ContentType.objects.get_for_model(WorkOrder)
     context['wo_attachments'] = Attachment.objects.filter(content_type=ct, object_id=wo.pk)
@@ -1293,7 +1293,7 @@ class MileageDistanceView(LoginRequiredMixin, View):
 
 class MileageCreateView(LoginRequiredMixin, View):
     def get(self, request):
-        form = MileageForm(initial={'trip_date': timezone.now().date()})
+        form = MileageForm(initial={'trip_date': timezone.localdate()})
         return render(request, 'core/mileage_form.html', {'form': form})
 
     def post(self, request):
@@ -1365,7 +1365,7 @@ class WorkOrderMileageCreateView(LoginRequiredMixin, View):
         parts = [client.address_line1, client.address_city, client.address_state, client.address_zip] if client else []
         client_address = ', '.join(p for p in parts if p)
         form = MileageForm(initial={
-            'trip_date': timezone.now().date(),
+            'trip_date': timezone.localdate(),
             'from_location': settings.shop_address,
             'to_location': client_address,
             'purpose': 'Onsite service call',
@@ -3402,8 +3402,8 @@ class InvoiceExportView(LoginRequiredMixin, View):
                 inv.invoiced_date or '',
                 inv.paid_date or '',
                 inv.get_payment_method_display() if inv.payment_method else '',
-                wo.created_at.date() if wo.created_at else '',
-                wo.completed_date.date() if wo.completed_date else '',
+                timezone.localdate(wo.created_at) if wo.created_at else '',
+                timezone.localdate(wo.completed_date) if wo.completed_date else '',
                 inv.notes,
             ])
 
@@ -5180,7 +5180,7 @@ class ReportsView(LoginRequiredMixin, View):
         try:
             end_date = date.fromisoformat(end_date_str)
         except ValueError:
-            end_date = date.today()
+            end_date = timezone.localdate()
         try:
             start_date = date.fromisoformat(start_date_str)
         except ValueError:
@@ -5451,7 +5451,7 @@ class ReportsView(LoginRequiredMixin, View):
                 amt = sale.amount or Decimal('0')
                 revenue_total += amt
                 if sale.paid_at:
-                    period_totals[_period_key(sale.paid_at.date())] += amt
+                    period_totals[_period_key(timezone.localdate(sale.paid_at))] += amt
                 client_type_totals[_client_type_label(sale.client)] += amt
                 source_totals['Counter Sales'] += amt
 
@@ -5716,7 +5716,7 @@ class ReportsCSVView(LoginRequiredMixin, View):
         try:
             end_date = date.fromisoformat(end_date_str)
         except ValueError:
-            end_date = date.today()
+            end_date = timezone.localdate()
         try:
             start_date = date.fromisoformat(start_date_str)
         except ValueError:
@@ -5884,7 +5884,7 @@ class ReportsCSVView(LoginRequiredMixin, View):
                     sale.amount or '',
                     sale.get_payment_method_display() if sale.payment_method else '',
                     sale.reference or '',
-                    sale.paid_at.date() if sale.paid_at else '',
+                    timezone.localdate(sale.paid_at) if sale.paid_at else '',
                 ])
 
         else:
@@ -7631,7 +7631,7 @@ class WorkOrderBillingUpdateView(LoginRequiredMixin, View):
         if billing_status in valid_statuses:
             invoice.billing_status = billing_status
 
-        today = timezone.now().date()
+        today = timezone.localdate()
         if billing_status == 'invoiced' and not invoice.invoiced_date:
             invoice.invoiced_date = today
         if billing_status in ('paid', 'paid_direct') and not invoice.paid_date:

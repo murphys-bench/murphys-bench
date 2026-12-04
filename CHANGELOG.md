@@ -8,6 +8,17 @@ New work accumulates under **Unreleased** as it lands on `main` (each fix its ow
 verified on mb-test). When a batch is ready for production, it's cut as one version tag —
 the Unreleased entries move under that version and prod gets a single update.
 
+## Unreleased
+
+### Added
+
+- Time zone setting in Settings > Company. An existing shop keeps the zone it has; a new install starts with the server's instead of always Pacific.
+
+### Fixed
+
+- Paid dates, invoiced dates, Reports, exports, mileage and days open use the shop's own day. From late afternoon Pacific they were already on tomorrow, so an evening payment could count in the wrong month.
+- The restore list reads backup times by the server's clock, so they are right when it differs from the shop's time zone.
+
 ## v0.19.0 — 2026-11-08
 
 Inbound email release: an email that fails to become a ticket is kept, retried, and handed to a person instead of being lost.

@@ -22989,3 +22989,287 @@ def test_grouped_alert_keeps_a_reference_that_starts_another(monkeypatch, admin_
     assert 'The server did not return the message.' in description
     assert 'Also failing: imap:INBOX:10 (TimeoutError: timed out)' in description
 
+
+
+# ── The shop's own dates and time zone ──────────────────────────────────────
+#
+# MB asked "what is today?" in UTC. From 4 PM Pacific (5 PM in summer) UTC is already
+# on tomorrow, so an evening payment was recorded on the next day, and on the last
+# evening of a month in the next month. The zone was also one line in .env that no
+# screen showed. These run the clock at 6:30 PM Pacific, when the two disagree.
+
+@pytest.fixture
+def at(monkeypatch):
+    """at('2026-12-04T02:30') sets the clock, in UTC, for the rest of the test."""
+    from datetime import datetime, timezone as dt_timezone
+
+    def _set(utc):
+        stamp = datetime.fromisoformat(utc).replace(tzinfo=dt_timezone.utc)
+        monkeypatch.setattr('django.utils.timezone.now', lambda: stamp)
+        return stamp
+    return _set
+
+
+@pytest.fixture
+def pacific(settings):
+    """An install whose .env says Pacific, whatever the machine running the tests says."""
+    settings.TIME_ZONE = 'America/Los_Angeles'
+
+
+def _pick_zone(name):
+    site = SiteSettings.get()
+    site.time_zone = name
+    site.save()
+
+
+def _company_post(client, **extra):
+    return client.post(reverse('core:settings'), {
+        'tab': 'company', 'company-company_name': 'Acme Repair', **extra})
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('status, field', [('paid', 'paid_date'), ('invoiced', 'invoiced_date')])
+def test_evening_billing_is_dated_today_not_tomorrow(
+        client, admin_user, client_obj, at, pacific, status, field):
+    from datetime import date
+    from decimal import Decimal
+    at('2026-12-04T02:30')                       # Dec 3, 6:30 PM in the shop
+    wo = WorkOrder.objects.create(client=client_obj)
+    _POSInvoice.objects.filter(work_order=wo).update(amount=Decimal('75.00'))
+    client.force_login(admin_user)
+    client.post(reverse('core:wo_billing_update', args=[wo.pk]), {'billing_status': status})
+    assert getattr(_POSInvoice.objects.get(work_order=wo), field) == date(2026, 12, 3)
+
+
+@pytest.mark.django_db
+def test_evening_payment_lands_on_today_in_reports(client, admin_user, client_obj, at, pacific):
+    from decimal import Decimal
+    at('2026-12-04T02:30')
+    wo = WorkOrder.objects.create(client=client_obj)
+    _POSInvoice.objects.filter(work_order=wo).update(amount=Decimal('75.00'))
+    client.force_login(admin_user)
+    client.post(reverse('core:wo_billing_update', args=[wo.pk]), {'billing_status': 'paid'})
+    resp = client.get(reverse('core:reports'), {
+        'start_date': '2026-12-03', 'end_date': '2026-12-03', 'granularity': 'day'})
+    assert resp.context['revenue_by_period'] == [('2026-12-03', Decimal('75.00'))]
+
+
+@pytest.mark.django_db
+def test_last_evening_of_the_month_counts_in_that_month(client, admin_user, client_obj, at, pacific):
+    from decimal import Decimal
+    paid = at('2026-12-01T02:30')                # Nov 30, 6:30 PM in the shop
+    sale = Sale.objects.create(client=client_obj, status='completed',
+                               amount=Decimal('25.00'), payment_method='cash')
+    Sale.objects.filter(pk=sale.pk).update(paid_at=paid)
+    client.force_login(admin_user)
+    november = {'start_date': '2026-11-01', 'end_date': '2026-11-30'}
+    resp = client.get(reverse('core:reports'), november)
+    assert resp.context['revenue_by_period'] == [('2026-11', Decimal('25.00'))]
+    export = client.get(reverse('core:reports_csv', args=['counter_sales']), november).content.decode()
+    assert '2026-11-30' in export and '2026-12-01' not in export
+
+
+@pytest.mark.django_db
+def test_mileage_forms_start_on_the_shops_day(client, admin_user, client_obj, at, pacific):
+    from datetime import date
+    at('2026-12-04T02:30')
+    wo = WorkOrder.objects.create(client=client_obj)
+    client.force_login(admin_user)
+    for url in (reverse('core:mileage_create'), reverse('core:wo_mileage_create', args=[wo.pk])):
+        assert client.get(url).context['form'].initial['trip_date'] == date(2026, 12, 3), url
+
+
+@pytest.mark.django_db
+def test_work_order_days_are_counted_in_shop_days(client, admin_user, client_obj, at, pacific):
+    opened = at('2026-12-03T02:30')              # Dec 2, 6:30 PM
+    wo = WorkOrder.objects.create(client=client_obj)
+    WorkOrder.objects.filter(pk=wo.pk).update(created_at=opened)
+    at('2026-12-03T17:00')                       # Dec 3, 9 AM
+    client.force_login(admin_user)
+    assert client.get(reverse('core:work_order_detail', args=[wo.pk])).context['days_open'] == 1
+
+    closed = at('2026-12-04T02:30')              # Dec 3, 6:30 PM
+    WorkOrder.objects.filter(pk=wo.pk).update(completed_date=closed, status='completed')
+    client.force_login(admin_user)               # 9 hours on, the first session has expired
+    assert client.get(reverse('core:work_order_detail', args=[wo.pk])).context['days_open'] == 1
+    export = client.get(reverse('core:client_invoice_export', args=[client_obj.pk])).content.decode()
+    assert '2026-12-02' in export and '2026-12-03' in export and '2026-12-04' not in export
+
+
+@pytest.mark.django_db
+def test_the_zone_picked_in_settings_beats_the_one_in_env(client, admin_user, at, pacific):
+    from datetime import date
+    at('2026-12-04T02:30')                       # Dec 3 in Los Angeles, Dec 4 in Tokyo
+    client.force_login(admin_user)
+    reports = reverse('core:reports')
+    assert client.get(reports).context['end_date'] == date(2026, 12, 3)
+    _company_post(client, **{'company-time_zone': 'Asia/Tokyo'})
+    assert SiteSettings.get().time_zone == 'Asia/Tokyo'
+    # The next page, with no restart.
+    assert client.get(reports).context['end_date'] == date(2026, 12, 4)
+    assert client.get(reverse('core:mileage_create')).context['form'].initial['trip_date'] == date(2026, 12, 4)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('zone', ['America/Los_Angeles', 'America/Chicago', 'Etc/UTC', 'UTC'])
+def test_an_existing_shop_keeps_its_zone(client, admin_user, settings, zone):
+    """Before anything is picked, Settings shows .env's zone, and saving the page for
+    some other reason (a new phone number) leaves the shop on it."""
+    settings.TIME_ZONE = zone
+    client.force_login(admin_user)
+    assert SiteSettings.get().time_zone == ''
+    page = client.get(reverse('core:settings') + '?tab=company')
+    field = page.context['forms']['company']['time_zone']
+    assert field.value() == zone
+    assert f'<option value="{zone}" selected>' in str(field)
+    _company_post(client, **{'company-time_zone': zone})
+    assert SiteSettings.get().time_zone == zone
+
+
+@pytest.mark.django_db
+def test_a_save_without_the_zone_field_leaves_the_zone_alone(client, admin_user, pacific):
+    _pick_zone('America/Denver')
+    client.force_login(admin_user)
+    _company_post(client)
+    site = SiteSettings.get()
+    assert (site.company_name, site.time_zone) == ('Acme Repair', 'America/Denver')
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bad', ['Mars/Olympus', '../../etc/passwd', 'America'])
+def test_a_zone_that_does_not_exist_is_refused(client, admin_user, pacific, bad):
+    from django.core.exceptions import ValidationError
+    from core.shop_time import validate_time_zone
+    _pick_zone('America/Denver')
+    client.force_login(admin_user)
+    resp = _company_post(client, **{'company-time_zone': bad})
+    assert resp.status_code == 200 and resp.context['forms']['company'].errors['time_zone']
+    assert SiteSettings.get().time_zone == 'America/Denver'
+    with pytest.raises(ValidationError):         # the admin site takes typed text
+        validate_time_zone(bad)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bad', ['Mars/Olympus', '../../etc/passwd', 'America'])
+def test_a_saved_zone_the_server_lost_does_not_take_pages_down(client, admin_user, pacific, caplog, bad):
+    """A restore can bring a name this server's zone list doesn't have."""
+    from core import shop_time
+    shop_time._warn_unknown.cache_clear()
+    SiteSettings.get()
+    SiteSettings.objects.update(time_zone=bad)
+    client.force_login(admin_user)
+    with caplog.at_level(logging.ERROR, logger='core'):
+        for _ in range(2):
+            page = client.get(reverse('core:settings') + '?tab=company')
+            assert page.status_code == 200
+    assert page.context['forms']['company']['time_zone'].value() == 'America/Los_Angeles'
+    assert len([r for r in caplog.records if bad in r.getMessage()]) == 1, 'said once, not per page'
+
+
+@pytest.mark.django_db
+def test_the_shops_zone_ends_with_the_request(rf, pacific):
+    from django.utils import timezone
+    from core.middleware import ShopTimeZoneMiddleware
+    _pick_zone('Asia/Tokyo')
+    before, seen = timezone.get_current_timezone_name(), []
+
+    def broken_view(request):
+        seen.append(str(timezone.get_current_timezone()))
+        raise RuntimeError('boom')
+    with pytest.raises(RuntimeError):
+        ShopTimeZoneMiddleware(broken_view)(rf.get('/'))
+    assert seen == ['Asia/Tokyo']
+    assert timezone.get_current_timezone_name() == before
+
+
+def test_every_command_runs_on_the_shops_clock():
+    """Commands never pass through middleware, and the timers run several all day."""
+    from django.core.management import load_command_class
+    from core.management.base import ShopTimeCommand
+    folder = _repo_root() / 'core' / 'management' / 'commands'
+    names = sorted(p.stem for p in folder.glob('*.py') if p.stem != '__init__')
+    assert 'fetch_inbound_email' in names
+    no_clock_needed = {'dump_schema'}            # prints the models; never opens the database
+    off = [n for n in names if n not in no_clock_needed
+           and not isinstance(load_command_class('core', n), ShopTimeCommand)]
+    assert off == []
+
+
+@pytest.mark.django_db
+def test_a_timer_job_prints_the_time_in_the_shops_zone(at, pacific):
+    from io import StringIO
+    from django.core.management import call_command
+    at('2026-12-04T02:30')
+    out = StringIO()
+    call_command('check_sla_overdue', stdout=out)
+    assert '2026-12-03 18:30' in out.getvalue()
+    _pick_zone('Asia/Tokyo')
+    out = StringIO()
+    call_command('check_sla_overdue', stdout=out)
+    assert '2026-12-04 11:30' in out.getvalue()
+
+
+@pytest.mark.django_db
+def test_backup_times_are_read_on_the_servers_clock(monkeypatch):
+    """The backup script stamps file names with the server's clock. Picking another
+    zone in Settings must not move when a backup says it was taken."""
+    from datetime import datetime, timezone as dt_timezone
+    from zoneinfo import ZoneInfo
+    from django.utils import timezone
+    from core import restore_ops
+    monkeypatch.setattr('core.shop_time.server_timezone', lambda: ZoneInfo('America/New_York'))
+    for shop in ('America/Los_Angeles', 'Asia/Tokyo'):
+        with timezone.override(shop):
+            assert restore_ops.taken_at('mb-backup-20261203-020000.tar.gz') == \
+                datetime(2026, 12, 3, 7, 0, tzinfo=dt_timezone.utc)
+
+
+def test_server_clock_is_utc_when_the_server_names_no_zone(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta
+    from core import shop_time
+    broken = tmp_path / 'localtime'
+    for _ in range(2):                           # missing, then not a zone file
+        monkeypatch.setattr(shop_time, 'LOCALTIME', broken)
+        assert shop_time.server_timezone().utcoffset(datetime(2026, 12, 3)) == timedelta(0)
+        broken.write_text('not a zone file')
+
+
+def test_no_code_asks_for_the_date_in_london():
+    """timezone.localdate() is the only way to ask what day it is."""
+    pattern = re.compile(
+        r'now\(\)\.date\(\)|\bdate\.today\(\)|datetime\.now\(\)|datetime\.today\(\)'
+        r'|\b\w+_(?:at|date)\.date\(\)|\{timezone\.now\(\):')
+    hits = []
+    for path in sorted((_repo_root() / 'core').rglob('*.py')):
+        if path.name in ('tests.py', 'shop_time.py', 'dump_schema.py') or 'migrations' in path.parts:
+            continue
+        hits += [f'{path.name}:{n}' for n, line in enumerate(path.read_text().splitlines(), 1)
+                 if pattern.search(line)]
+    assert hits == []
+
+
+@pytest.mark.parametrize('timedatectl, etc_timezone, localtime, expected', [
+    ('America/Chicago', 'America/Denver', '', 'America/Chicago'),
+    ('', 'America/Denver', '', 'America/Denver'),                       # no systemd
+    ('n/a', '', '/usr/share/zoneinfo/Europe/Paris', 'Europe/Paris'),    # an unusable answer
+    ('', '', '', 'UTC'),                                                # nothing to go on
+    ('n/a', 'America', '/etc/localtime', 'UTC'),                        # nothing usable
+])
+def test_installer_starts_a_shop_in_the_servers_zone(tmp_path, timedatectl, etc_timezone, localtime, expected):
+    """Every new install used to be written as Pacific."""
+    import subprocess
+    import sys
+    src = (_repo_root() / 'scripts' / 'install.sh').read_text()
+    start = src.index('detect_timezone() {')
+    function = src[start:src.index('\n}\n', start) + 3]
+    (tmp_path / 'python').symlink_to(sys.executable)
+
+    def stub(name, answer):
+        body = f"printf '%s\\n' '{answer}'" if answer else 'return 1'
+        return f'{name}() {{ {body}; }}\n'
+    script = ('set -euo pipefail\n' + f'VENV={tmp_path}\n' + stub('timedatectl', timedatectl)
+              + stub('cat', etc_timezone) + stub('readlink', localtime) + function
+              + 'ENV_TZ="$(detect_timezone)"\necho "TIMEZONE=${ENV_TZ}"\n')
+    run = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
+    assert (run.returncode, run.stdout) == (0, f'TIMEZONE={expected}\n'), run.stderr
+    assert 'TIMEZONE=${ENV_TZ}' in src and 'TIMEZONE=America' not in src

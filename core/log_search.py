@@ -137,9 +137,9 @@ def _notification_qs():
 
 def _notification_row(e):
     if e.dismissed_at:
-        state = f'Dismissed {e.dismissed_at:%b %d %H:%M}'
+        state = f'Dismissed {timezone.localtime(e.dismissed_at):%b %d %H:%M}'
     elif e.read_at:
-        state = f'Read {e.read_at:%b %d %H:%M}'
+        state = f'Read {timezone.localtime(e.read_at):%b %d %H:%M}'
     else:
         state = 'Unread' if not e.is_read else 'Read'
     return LogRow(

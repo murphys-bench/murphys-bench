@@ -23,11 +23,13 @@ import os
 import shutil
 import tarfile
 import tempfile
-from datetime import datetime
 
 from django.apps import apps
 from django.conf import settings
-from django.core.management.base import BaseCommand, CommandError
+from django.core.management.base import CommandError
+from django.utils import timezone
+
+from core.management.base import ShopTimeCommand
 
 REDACTED = '***REDACTED***'
 
@@ -43,7 +45,7 @@ def _is_secret_field(field):
     return type(field).__name__.startswith('Encrypted')
 
 
-class Command(BaseCommand):
+class Command(ShopTimeCommand):
     help = ('Export all data to portable CSVs + a media bundle (tar.gz). '
             'Encrypted secrets are redacted unless --include-secrets is given.')
 
@@ -67,7 +69,7 @@ class Command(BaseCommand):
         out_dir = opts['output'] or os.path.join(base_dir, 'backups')
         os.makedirs(out_dir, exist_ok=True)
 
-        ts = datetime.now().strftime('%Y%m%d-%H%M%S')
+        ts = timezone.localtime().strftime('%Y%m%d-%H%M%S')
         archive = os.path.join(out_dir, f'mb-export-{ts}.tar.gz')
 
         stage = tempfile.mkdtemp(prefix='mb-export-', dir=out_dir)
@@ -169,7 +171,7 @@ class Command(BaseCommand):
             '',
             'CSV notes:',
             '  - Foreign keys are exported as the related row id (column ends in _id).',
-            '  - Timestamps are in the server timezone.',
+            '  - Timestamps are in UTC (they end in +00:00). Plain dates are the shop\'s own.',
             '',
             'Row counts:',
         ]
