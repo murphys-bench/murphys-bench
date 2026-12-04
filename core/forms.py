@@ -686,22 +686,9 @@ _SS_SELECT = 'px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outlin
 
 
 class CompanySettingsForm(forms.ModelForm):
-    time_zone = forms.ChoiceField(required=False, label='Time zone')
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        # The zone in force, which is not the saved one if this server doesn't know that.
-        current = str(shop_timezone())
-        self.fields['time_zone'].choices = time_zone_choices(current)
-        self.initial['time_zone'] = current
-
-    def clean_time_zone(self):
-        # The list has no blank row, so an empty value means the field wasn't sent.
-        return self.cleaned_data.get('time_zone') or self.instance.time_zone
-
     class Meta:
         model = SiteSettings
-        fields = ['company_name', 'company_address_line1', 'company_address_line2', 'company_phone', 'company_email', 'time_zone', 'company_logo']
+        fields = ['company_name', 'company_address_line1', 'company_address_line2', 'company_phone', 'company_email', 'company_logo']
         widgets = {
             'company_name': forms.TextInput(attrs={'class': _SS_INPUT}),
             'company_address_line1': forms.TextInput(attrs={'class': _SS_INPUT, 'placeholder': '235 Coolidge St.'}),
@@ -709,6 +696,25 @@ class CompanySettingsForm(forms.ModelForm):
             'company_phone': forms.TextInput(attrs={'class': _SS_INPUT, 'placeholder': '503-555-0100'}),
             'company_email': forms.EmailInput(attrs={'class': _SS_INPUT}),
         }
+
+
+class TimeZoneForm(forms.ModelForm):
+    """On its own, with its own Save. As one more field of the Company form, saving a new
+    phone number also saved whatever zone that page happened to be showing: an older one,
+    or the stand-in shown when this server doesn't know the saved zone."""
+    time_zone = forms.ChoiceField(label='Time zone')
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The zone in force, which is not the saved one if this server doesn't know that.
+        current = str(shop_timezone())
+        self.fields['time_zone'].choices = time_zone_choices(current)
+        self.initial['time_zone'] = current
+        self.unknown = '' if self.instance.time_zone == current else self.instance.time_zone
+
+    class Meta:
+        model = SiteSettings
+        fields = ['time_zone']
 
 
 class OutboundEmailSettingsForm(forms.ModelForm):

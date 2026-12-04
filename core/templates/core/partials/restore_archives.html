@@ -11,6 +11,7 @@ an explicit button that names what was chosen, then the modal confirm.
 <div id="restore-archives" data-mb-restore-picker>
     {% for err in archive_errors %}<div class="alert alert-warning">{{ err }}</div>{% endfor %}
     {% if archives %}
+    <div class="form-hint mb-2">Taken comes from the backup's name and goes by the server's clock. If that clock was changed since, older backups show the wrong time by the difference.</div>
     <div class="table-responsive border rounded mb-3">
     <table class="table table-vcenter mb-0">
         <thead><tr><th></th><th>Taken</th><th>Backup</th><th>Where</th><th class="text-end">Size</th></tr></thead>

@@ -10,11 +10,23 @@
             <div class="col-12"><label class="form-label">Address line 2</label>{{ forms.company.company_address_line2|tabler_input }}</div>
             <div class="col-md-6"><label class="form-label">Phone</label>{{ forms.company.company_phone|tabler_input }}</div>
             <div class="col-md-6"><label class="form-label">Email</label>{{ forms.company.company_email|tabler_input }}</div>
-            <div class="col-12"><label class="form-label" for="{{ forms.company.time_zone.id_for_label }}">Time zone</label>{{ forms.company.time_zone|tabler_input }}{% for e in forms.company.time_zone.errors %}<div class="text-danger small">{{ e }}</div>{% endfor %}<div class="form-hint">MB uses this to decide what day it is, for paid dates, reports and the times on every screen. By the saved zone it is now {% now "D, M j, g:i A" %}.</div></div>
             <div class="col-12"><label class="form-label">Logo</label>{% if settings.company_logo %}<div class="mb-2"><img src="{{ settings.company_logo.url }}" alt="Company logo" style="max-height:4rem;" class="border rounded p-1"></div>{% endif %}{{ forms.company.company_logo|tabler_input }}<div class="form-hint">PNG or JPG. Horizontal with a transparent background works best.</div></div>
         </div>
     </div>
     <div class="card-footer"><button type="submit" class="btn btn-primary">Save company info</button></div>
+</form>
+<form method="post" class="card mt-3">
+    {% csrf_token %}<input type="hidden" name="tab" value="time_zone">
+    <div class="card-header"><div><h3 class="card-title">Time zone</h3><div class="card-subtitle">MB uses this to decide what day it is, for paid dates, reports and the times on every screen.</div></div></div>
+    <div class="card-body">
+        {% with f=forms.time_zone.time_zone %}
+        {% if forms.time_zone.unknown %}<div class="alert alert-warning d-block">This server does not know the saved time zone, {{ forms.time_zone.unknown }}, so MB is using {{ f.value }}. Pick the right one and save it.</div>{% endif %}
+        <label class="form-label" for="{{ f.id_for_label }}">Time zone</label>{{ f|tabler_input }}
+        {% for e in f.errors %}<div class="text-danger small">{{ e }}</div>{% endfor %}
+        {% endwith %}
+        <div class="form-hint">By the saved zone it is now {% now "D, M j, g:i A" %}.</div>
+    </div>
+    <div class="card-footer"><button type="submit" class="btn btn-primary">Save time zone</button></div>
 </form>
 <div class="card mt-3">
     <div class="card-header"><div><h3 class="card-title">Report header preview</h3><div class="card-subtitle">Save first to see changes here.</div></div></div>

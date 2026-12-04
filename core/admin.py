@@ -1,5 +1,10 @@
+import copy
+
+from auditlog.admin import LogEntryAdmin
+from auditlog.models import LogEntry
 from django.contrib import admin
 from django import forms
+from .shop_time import local_changes
 from .models import (
     User, Client, Contact, Device, DeviceType, Contract, Ticket, TicketReply, WorkOrder, WorkOrderNote,
     WorkOrderItem, Mileage, RepairType, Checklist, ChecklistItem, CannedResponse, CannedResponseCategory,
@@ -9,6 +14,21 @@ from .models import (
     CustomField, CustomFieldChoice, CustomFieldValue,
     CatalogItem, LineItem, ContactPhone, MFAResetLog,
 )
+
+
+admin.site.unregister(LogEntry)
+
+
+@admin.register(LogEntry)
+class ShopTimeLogEntryAdmin(LogEntryAdmin):
+    """The change log, with its times on the shop's clock. The stock page prints the
+    stored UTC text."""
+
+    @admin.display(description='Changes')
+    def msg(self, obj):
+        shown = copy.copy(obj)
+        shown.changes = local_changes(obj.content_type.model_class(), obj.changes)
+        return super().msg(shown)
 
 
 @admin.register(Role)

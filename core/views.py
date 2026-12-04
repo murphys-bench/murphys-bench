@@ -24,7 +24,7 @@ from django.utils import timezone
 from django.utils.html import escape
 from two_factor.views import SetupView as TwoFactorSetupView
 from .middleware import mfa_setup_is_mandatory
-from .shop_time import clock_mismatch
+from .shop_time import clock_mismatch, day_end, day_start
 from .models import (
     FollowUp,
     WorkOrder, WorkOrderNote, WorkOrderItem, Client, Device, Mileage, ChecklistItem,
@@ -49,6 +49,7 @@ from .forms import (WorkOrderForm, ClientForm, ContactForm, DeviceForm, DeviceQu
                     CompanySettingsForm, OutboundEmailSettingsForm, InboundEmailSettingsForm,
                     AttachmentSettingsForm, SecuritySettingsForm, MileageSettingsForm,
                     ColorSettingsForm, InvoiceNinjaSettingsForm, BackupSettingsForm,
+                    TimeZoneForm,
                     ProspectForm, EstimateForm, SaleForm, SaleCheckoutForm,
                     ContractForm)
 
@@ -94,19 +95,14 @@ def _audit_entries(obj):
     keys like 'items' that shadow dict.items().
     """
     from auditlog.models import LogEntry
-    from django.db.models import DateTimeField
-    from .shop_time import stored_time
+    from .shop_time import local_changes
     entries = LogEntry.objects.get_for_object(obj).select_related('actor')[:50]
-    # By the field's type, never by how the text looks: a subject can look like a time.
-    time_fields = {f.name for f in obj._meta.get_fields() if isinstance(f, DateTimeField)}
     result = []
     for entry in entries:
         changes = []
-        for field, values in (entry.changes or {}).items():
+        for field, values in local_changes(type(obj), entry.changes).items():
             old_val = values[0] if len(values) > 0 else ''
             new_val = values[1] if len(values) > 1 else ''
-            if field in time_fields:
-                old_val, new_val = stored_time(old_val), stored_time(new_val)
             changes.append({'field': field, 'old': old_val, 'new': new_val})
         result.append({'entry': entry, 'changes': changes})
     return result
@@ -5193,12 +5189,7 @@ class ReportsView(LoginRequiredMixin, View):
         except ValueError:
             start_date = end_date - timedelta(days=30)
 
-        start_dt = timezone.make_aware(
-            timezone.datetime(start_date.year, start_date.month, start_date.day)
-        )
-        end_dt = timezone.make_aware(
-            timezone.datetime(end_date.year, end_date.month, end_date.day, 23, 59, 59)
-        )
+        start_dt, end_dt = day_start(start_date), day_end(end_date)
 
         tickets_in_range = Ticket.objects.filter(created_at__range=(start_dt, end_dt))
 
@@ -5728,8 +5719,7 @@ class ReportsCSVView(LoginRequiredMixin, View):
             start_date = date.fromisoformat(start_date_str)
         except ValueError:
             start_date = end_date - timedelta(days=30)
-        start_dt = timezone.make_aware(timezone.datetime(start_date.year, start_date.month, start_date.day))
-        end_dt = timezone.make_aware(timezone.datetime(end_date.year, end_date.month, end_date.day, 23, 59, 59))
+        start_dt, end_dt = day_start(start_date), day_end(end_date)
 
         response = HttpResponse(content_type='text/csv')
         response['Content-Disposition'] = f'attachment; filename="report_{report}.csv"'
@@ -7709,6 +7699,7 @@ SETTINGS_TABS = [
     ('mileage',      'Mileage',        MileageSettingsForm),
     ('invoice_ninja', 'Invoice Ninja', InvoiceNinjaSettingsForm),
     ('backups',       'Backups',        BackupSettingsForm),
+    ('time_zone',     'Time zone',      TimeZoneForm),
     ('repair_types',     'Repair Types',     None),
     ('canned_responses', 'Canned Responses', None),
     ('checklist_items',  'Checklist Items',  None),
@@ -7733,7 +7724,9 @@ SETTINGS_TABS = [
 # 'backups' is rendered as a card INSIDE the Maintenance tab (alongside Updates),
 # not as its own nav entry — its SETTINGS_TABS row exists only so its form lands
 # in forms_map and the POST dispatch can find BackupSettingsForm.
-SETTINGS_NAV_TABS = [(key, label) for key, label, _ in SETTINGS_TABS if key != 'backups']
+# 'time_zone' is the same: its own card, and its own Save, on the Company tab.
+SETTINGS_CARDS = {'backups': 'maintenance', 'time_zone': 'company'}
+SETTINGS_NAV_TABS = [(key, label) for key, label, _ in SETTINGS_TABS if key not in SETTINGS_CARDS]
 
 # Groups the flat tab list into labeled, collapsible sidebar sections.
 SETTINGS_TAB_GROUPS = [
@@ -8307,15 +8300,15 @@ class SettingsView(SettingsAdminMixin, View):
                     messages.info(request, f'Added {seed} as the default sending address '
                                            f'(from Company Info). Edit it below.')
             messages.success(request, 'Settings saved.')
-            return redirect(f"{request.path}?tab={tab}")
+            return redirect(f"{request.path}?tab={SETTINGS_CARDS.get(tab, tab)}")
 
         forms_map = {}
         for key, _, FC in SETTINGS_TABS:
             if not FC:
                 continue
             forms_map[key] = form if key == tab else FC(instance=site, prefix=key)
-        # The Backups form is a card inside the Maintenance tab — re-render there.
-        active_tab = 'maintenance' if tab == 'backups' else tab
+        # A card's form re-renders on the tab that holds it.
+        active_tab = SETTINGS_CARDS.get(tab, tab)
         ctx = {
             'settings': site,
             'active_tab': active_tab,

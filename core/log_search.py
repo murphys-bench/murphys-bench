@@ -20,11 +20,13 @@ setting. If that default ever needs to change it is one branch in the view's
 `_log_search_context` — nothing here assumes either mode is the primary one.
 """
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime
 
 from django.db.models import Q
 from django.urls import reverse
 from django.utils import timezone
+
+from .shop_time import day_end, day_start
 
 #: Cap on rows pulled from each source before merging, so the unified view
 #: shows at most len(SOURCES) x this before trimming to `UNIFIED_LIMIT`.
@@ -221,8 +223,7 @@ def parse_date(value, *, end_of_day=False):
         d = datetime.strptime(value.strip(), '%Y-%m-%d').date()
     except (ValueError, AttributeError):
         return None
-    stamp = datetime.combine(d, time.max if end_of_day else time.min)
-    return timezone.make_aware(stamp) if timezone.is_naive(stamp) else stamp
+    return day_end(d) if end_of_day else day_start(d)
 
 
 def search_source(key, q='', dt_from=None, dt_to=None):

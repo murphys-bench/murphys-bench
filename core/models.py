@@ -2083,7 +2083,7 @@ class CredentialAccessLog(models.Model):
         ordering = ['-accessed_at']
 
     def __str__(self):
-        return f'{self.user} {self.action} "{self.credential.name}" at {self.accessed_at}'
+        return f'{self.user} {self.action} "{self.credential.name}" at {timezone.localtime(self.accessed_at):%Y-%m-%d %H:%M}'
 
 
 class DeviceCredentialAccessLog(models.Model):
@@ -2112,7 +2112,7 @@ class DeviceCredentialAccessLog(models.Model):
         ordering = ['-accessed_at']
 
     def __str__(self):
-        return f'{self.user} {self.action} credentials on "{self.device.name}" at {self.accessed_at}'
+        return f'{self.user} {self.action} credentials on "{self.device.name}" at {timezone.localtime(self.accessed_at):%Y-%m-%d %H:%M}'
 
 
 class MFAResetLog(models.Model):
@@ -2140,7 +2140,7 @@ class MFAResetLog(models.Model):
 
     def __str__(self):
         who = self.actor or 'CLI break-glass'
-        return f'MFA reset for {self.target} by {who} ({self.source}) at {self.created_at}'
+        return f'MFA reset for {self.target} by {who} ({self.source}) at {timezone.localtime(self.created_at):%Y-%m-%d %H:%M}'
 
 
 def reset_user_mfa(target, actor=None, source='web', note=''):

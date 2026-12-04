@@ -93,6 +93,24 @@ log(){ echo "$(date "+%F %T") $*" | tee -a "$LOG"; }
 fail(){ log "BACKUP FAILED: $*"; emit_status failed; hc_ping /fail; exit 1; }
 
 mkdir -p "$STAGE"
+
+# One shipped backup at a time. The schedule and "Back up now" are separate services, and
+# each run prunes the destination: two overlapping runs that each keep only their own
+# archive delete each other's, and both report success. Held from here to exit, pruning
+# included; the kernel lets go of it if this script dies. --staging-only ships and prunes
+# nothing, so an update never waits for a slow upload.
+if [ "$STAGING_ONLY" = "0" ]; then
+    command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux), so backups cannot be kept from overlapping"
+    exec 9>"$APP/logs/backup.lock"
+    if ! flock -n 9; then
+        log "another backup is running; waiting for it to finish"
+        flock -w 1200 9 || fail "another backup was still running after 20 minutes"
+    fi
+    # Named for when it is taken, not for when it started waiting.
+    TS="$(date +%Y%m%d-%H%M%S)"
+    SNAP="$STAGE/db-$TS.sqlite3"
+    ARCHIVE="$STAGE/mb-backup-$TS.tar.gz"
+fi
 log "=== backup start $TS ==="
 
 # 1) Consistent online snapshot via Python stdlib (safe while app is live)

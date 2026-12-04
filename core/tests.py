@@ -9,6 +9,7 @@ Run with:  venv/bin/python -m pytest
 import json
 import logging
 import re
+from datetime import datetime, tzinfo
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -23022,6 +23023,10 @@ def _pick_zone(name):
     site.save()
 
 
+def _zone_post(client, zone):
+    return client.post(reverse('core:settings'), {'tab': 'time_zone', 'time_zone-time_zone': zone})
+
+
 def _company_post(client, **extra):
     return client.post(reverse('core:settings'), {
         'tab': 'company', 'company-company_name': 'Acme Repair', **extra})
@@ -23103,7 +23108,7 @@ def test_the_zone_picked_in_settings_beats_the_one_in_env(client, admin_user, at
     client.force_login(admin_user)
     reports = reverse('core:reports')
     assert client.get(reports).context['end_date'] == date(2026, 12, 3)
-    _company_post(client, **{'company-time_zone': 'Asia/Tokyo'})
+    _zone_post(client, 'Asia/Tokyo')
     assert SiteSettings.get().time_zone == 'Asia/Tokyo'
     # The next page, with no restart.
     assert client.get(reports).context['end_date'] == date(2026, 12, 4)
@@ -23119,20 +23124,29 @@ def test_an_existing_shop_keeps_its_zone(client, admin_user, settings, zone):
     client.force_login(admin_user)
     assert SiteSettings.get().time_zone == zone
     page = client.get(reverse('core:settings') + '?tab=company')
-    field = page.context['forms']['company']['time_zone']
+    field = page.context['forms']['time_zone']['time_zone']
     assert field.value() == zone
     assert f'<option value="{zone}" selected>' in str(field)
-    _company_post(client, **{'company-time_zone': zone})
+    _company_post(client)
+    assert SiteSettings.get().time_zone == zone
+    assert _zone_post(client, zone).url.endswith('?tab=company')
     assert SiteSettings.get().time_zone == zone
 
 
 @pytest.mark.django_db
-def test_a_save_without_the_zone_field_leaves_the_zone_alone(client, admin_user, pacific):
-    _pick_zone('America/Denver')
+@pytest.mark.parametrize('saved', ['America/Denver', 'Mars/Olympus'])
+def test_saving_the_company_page_never_touches_the_zone(client, admin_user, pacific, saved):
+    """Outside review, Dec 4: an old open page put back an earlier zone, and a zone this
+    server doesn't know was replaced by the stand-in, both on saving something else."""
     client.force_login(admin_user)
-    _company_post(client)
+    SiteSettings.get()
+    SiteSettings.objects.update(time_zone=saved)
+    page = client.get(reverse('core:settings') + '?tab=company').content.decode()
+    assert ('does not know the saved time zone, Mars/Olympus' in page) == (saved == 'Mars/Olympus')
+    # What a page opened before the zone was changed would send.
+    _company_post(client, **{'company-time_zone': 'America/Los_Angeles'})
     site = SiteSettings.get()
-    assert (site.company_name, site.time_zone) == ('Acme Repair', 'America/Denver')
+    assert (site.company_name, site.time_zone) == ('Acme Repair', saved)
 
 
 @pytest.mark.django_db
@@ -23142,8 +23156,10 @@ def test_a_zone_that_does_not_exist_is_refused(client, admin_user, pacific, bad)
     from core.shop_time import validate_time_zone
     _pick_zone('America/Denver')
     client.force_login(admin_user)
-    resp = _company_post(client, **{'company-time_zone': bad})
-    assert resp.status_code == 200 and resp.context['forms']['company'].errors['time_zone']
+    resp = _zone_post(client, bad)
+    assert resp.status_code == 200 and resp.context['active_tab'] == 'company'
+    assert resp.context['forms']['time_zone'].errors['time_zone']
+    assert 'is not one of the available choices' in resp.content.decode()
     assert SiteSettings.get().time_zone == 'America/Denver'
     with pytest.raises(ValidationError):         # the admin site takes typed text
         validate_time_zone(bad)
@@ -23162,7 +23178,7 @@ def test_a_saved_zone_the_server_lost_does_not_take_pages_down(client, admin_use
         for _ in range(2):
             page = client.get(reverse('core:settings') + '?tab=company')
             assert page.status_code == 200
-    assert page.context['forms']['company']['time_zone'].value() == 'America/Los_Angeles'
+    assert page.context['forms']['time_zone']['time_zone'].value() == 'America/Los_Angeles'
     assert len([r for r in caplog.records if bad in r.getMessage()]) == 1, 'said once, not per page'
 
 
@@ -23307,7 +23323,7 @@ def test_no_code_asks_for_the_date_in_london():
     """timezone.localdate() is the only way to ask what day it is."""
     pattern = re.compile(
         r'now\(\)\.date\(\)|\bdate\.today\(\)|datetime\.now\(\)|datetime\.today\(\)'
-        r'|\b\w+_(?:at|date)\.date\(\)|\{timezone\.now\(\):')
+        r'|\b\w+_(?:at|date)\.date\(\)|\{timezone\.now\(\):|\{self\.\w+_at[:}]')
     hits = []
     for path in sorted((_repo_root() / 'core').rglob('*.py')):
         if path.name in ('tests.py', 'shop_time.py', 'dump_schema.py') or 'migrations' in path.parts:
@@ -23412,19 +23428,42 @@ def test_the_logs_follow_the_zone_set_in_mb(client, admin_user, pacific):
     assert logging.Formatter('{asctime}', style='{').format(record).startswith('2026-12-03 18:30:00')
 
 
+class _LateToDaylightSaving(tzinfo):
+    """Los Angeles, except that it changes its clocks 3 hours later, as Beirut does against
+    Athens. A check once a week, or once a day, never lands in those hours."""
+
+    def utcoffset(self, dt):
+        from datetime import timedelta
+        local = dt.replace(tzinfo=None)
+        return timedelta(hours=-7 if datetime(2027, 3, 14, 6) <= local < datetime(2027, 11, 7, 2) else -8)
+
+    def dst(self, dt):
+        return None
+
+    def tzname(self, dt):
+        return 'PT'
+
+    def fromutc(self, dt):
+        from datetime import timedelta
+        late = datetime(2027, 3, 14, 13) <= dt.replace(tzinfo=None) < datetime(2027, 11, 7, 9)
+        return dt + timedelta(hours=-7 if late else -8)
+
+
 @pytest.mark.django_db
 @pytest.mark.parametrize('shop, server, warns', [
     ('America/Los_Angeles', 'America/Los_Angeles', False),
     ('America/Los_Angeles', 'America/Tijuana', False),    # another name, the same hours
     ('America/Los_Angeles', 'Etc/UTC', True),
     ('America/Denver', 'America/Phoenix', True),            # the same only in winter
+    ('America/Los_Angeles', 'late to daylight saving', True),
 ])
 def test_settings_warns_when_the_server_is_on_other_time(
         client, admin_user, monkeypatch, at, pacific, shop, server, warns):
     from zoneinfo import ZoneInfo
     at('2026-12-04T02:30')
     _pick_zone(shop)
-    monkeypatch.setattr('core.shop_time.server_timezone', lambda: ZoneInfo(server))
+    zone = _LateToDaylightSaving() if ' ' in server else ZoneInfo(server)
+    monkeypatch.setattr('core.shop_time.server_timezone', lambda: zone)
     client.force_login(admin_user)
     for tab in ('company', 'maintenance'):
         body = client.get(reverse('core:settings') + f'?tab={tab}').content.decode()
@@ -23468,3 +23507,199 @@ def test_pruning_keeps_the_backup_just_made_after_the_clock_goes_back(tmp_path, 
         p.unlink()
     assert subprocess.run(run.args, capture_output=True).returncode == 0
     assert [p.name for p in share.iterdir()] == ['mb-backup-20261203-190000.tar.gz']
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('utc, day', [
+    ('2026-12-04T07:59:59.500000', '2026-12-03'), ('2026-12-04T07:59:59.999999', '2026-12-03'),
+    ('2026-12-04T08:00:00', '2026-12-04'), ('2026-12-03T08:00:00', '2026-12-03'),
+])
+def test_the_last_second_of_the_day_is_in_reports(client, admin_user, client_obj, at, pacific, utc, day):
+    """The range stopped at 23:59:59, so a sale in the second after it was on no day at all."""
+    from decimal import Decimal
+    paid = at(utc)
+    sale = Sale.objects.create(client=client_obj, status='completed',
+                               amount=Decimal('25.00'), payment_method='cash')
+    Sale.objects.filter(pk=sale.pk).update(paid_at=paid)
+    client.force_login(admin_user)
+    for d in ('2026-12-02', '2026-12-03', '2026-12-04'):
+        q, here = {'start_date': d, 'end_date': d}, d == day
+        assert (client.get(reverse('core:reports'), q).context['counter_sales_total'] == 25) == here
+        export = client.get(reverse('core:reports_csv', args=['counter_sales']), q).content.decode()
+        assert (sale.sale_number in export) == here
+
+
+def test_a_shop_day_is_whole_on_the_days_the_clocks_change():
+    from datetime import date, timedelta
+    from django.utils import timezone
+    from core.shop_time import day_end, day_start
+    for zone, day, hours in (('America/Los_Angeles', date(2026, 12, 3), 24),
+                             ('America/Los_Angeles', date(2026, 11, 1), 25),
+                             ('America/Los_Angeles', date(2027, 3, 14), 23),
+                             ('Atlantic/Azores', date(2026, 10, 25), 25),      # midnight happens twice
+                             ('America/Santiago', date(2026, 9, 6), 23)):      # midnight is skipped
+        with timezone.override(zone):
+            assert day_end(day) + timedelta(microseconds=1) == day_start(day + timedelta(days=1))
+            length = day_end(day).timestamp() - day_start(day).timestamp()
+            assert round(length / 3600) == hours, (zone, day)
+
+
+@pytest.mark.django_db
+def test_admin_records_show_the_shops_time(client, admin_user, client_obj, at, pacific):
+    from auditlog.models import LogEntry
+    from django.utils import timezone
+    from core.models import CredentialAccessLog, DeviceCredentialAccessLog, MFAResetLog, OrgCredential
+    stamp = at('2026-12-04T02:30')
+    wo = WorkOrder.objects.create(client=client_obj)
+    wo.completed_date = stamp
+    wo.save()
+    entry = next(e for e in LogEntry.objects.get_for_object(wo) if e.action == LogEntry.Action.UPDATE)
+    client.force_login(admin_user)
+    from django.contrib import admin
+    shown = admin.site._registry[LogEntry].msg(entry)
+    assert 'Dec 3, 2026 6:30 PM' in shown and '2026-12-04' not in shown
+    assert entry.changes['completed_date'][1].startswith('2026-12-04 02:30'), 'the record itself is untouched'
+    device = Device.objects.create(client=client_obj, name='PC')
+    records = [MFAResetLog(target=admin_user, created_at=stamp),
+               CredentialAccessLog(credential=OrgCredential(name='Router'), user=admin_user, accessed_at=stamp),
+               DeviceCredentialAccessLog(device=device, user=admin_user, accessed_at=stamp)]
+    with timezone.override('America/Los_Angeles'):
+        for record in records:
+            assert str(record).endswith('at 2026-12-03 18:30'), str(record)
+
+
+def test_the_restore_list_says_whose_clock_its_times_are_on():
+    from django.template.loader import render_to_string
+    body = render_to_string('core/partials/restore_archives.html', {
+        'archives': [{'name': 'mb-backup-20261203-020000.tar.gz', 'source': 'local', 'size': 1, 'taken_at': None}]})
+    assert "goes by the server's clock" in body
+
+
+def _flock_on_path(tmp_path):
+    """Linux has flock; a Mac running the tests doesn't. This one takes the same lock."""
+    import os
+    import shutil
+    import sys
+    if shutil.which('flock'):
+        return os.environ['PATH']
+    folder = tmp_path / 'shim'
+    folder.mkdir()
+    (folder / 'flock').write_text(
+        f'#!{sys.executable}\nimport fcntl, sys, time\n'
+        'wait = 0 if sys.argv[1] == "-n" else float(sys.argv[2])\nend = time.time() + wait\n'
+        'while True:\n    try:\n        fcntl.flock(int(sys.argv[-1]), fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+        '        sys.exit(0)\n    except OSError:\n        if time.time() >= end:\n            sys.exit(1)\n'
+        '        time.sleep(0.05)\n')
+    (folder / 'flock').chmod(0o755)
+    return f'{folder}:{os.environ["PATH"]}'
+
+
+def test_two_backups_at_once_leave_the_newest_one(tmp_path):
+    """Outside review, Dec 4: the schedule and "Back up now" overlapped, each kept only its
+    own archive, both reported success, and the destination was left empty."""
+    import os
+    import sqlite3
+    import subprocess
+    repo = _repo_root()
+    if not (repo / 'venv' / 'bin' / 'python').exists():
+        pytest.skip("no local venv to point the script's snapshot step at")
+    app, share = tmp_path / 'app', tmp_path / 'share'
+    for folder in ('protected', 'media', 'logs', 'backups', 'bin'):
+        (app / folder).mkdir(parents=True)
+    share.mkdir()
+    (app / '.env').write_text('FIELD_ENCRYPTION_KEY=test\n')
+    (app / '.rclone.conf').write_text('')
+    (app / 'venv').symlink_to(repo / 'venv')
+    con = sqlite3.connect(app / 'db.sqlite3')
+    for i in range(55):
+        con.execute(f'CREATE TABLE t{i} (id INTEGER PRIMARY KEY)')
+    con.commit()
+    con.close()
+    (app / 'backup-config.env').write_text(
+        f'BACKUP_ONSITE_ENABLED=1\nBACKUP_ONSITE_RCLONE_REMOTE="{share}"\n'
+        'BACKUP_ONSITE_RETENTION_MODE=count\nBACKUP_ONSITE_RETENTION_VALUE=1\n')
+    (app / 'bin' / 'rclone').write_text(
+        '#!/usr/bin/env bash\nshift 2\ncase "$1" in\n copy) cp "$2" "$3"; sleep 2 ;;\n'
+        ' lsf) ls "${@: -1}"; sleep 1 ;;\n deletefile) rm -f "$2" ;;\nesac\n')
+    (app / 'bin' / 'rclone').chmod(0o755)
+    env = {**os.environ, 'MB_BACKUP_APP': str(app), 'PATH': _flock_on_path(tmp_path)}
+
+    def start():
+        return subprocess.Popen(['bash', str(repo / 'scripts' / 'mb_backup.sh')], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    import time
+    first = start()
+    time.sleep(1)
+    second = start()
+    out = [p.communicate(timeout=60)[0] for p in (first, second)]
+    assert (first.returncode, second.returncode) == (0, 0), out
+    assert 'another backup is running; waiting' in out[1]
+    assert len(list(share.iterdir())) == 1, out
+    assert f'backup start {next(share.iterdir()).name[10:25]}' in out[1], 'the later one is the one kept'
+    assert not list((app / 'backups').glob('*')), 'nothing left staged'
+
+
+def _restore_upgrade_step():
+    src = (_repo_root() / 'scripts' / 'restore.sh').read_text()
+    start = src.index('# 2b)')
+    body = src.index('<<"PY"', start)
+    body = src.index('\n', body) + 1
+    return src[body:src.index('\nPY\n', body) + 1]
+
+
+def test_restoring_a_backup_from_before_an_update_brings_it_up_to_date(tmp_path):
+    """Outside review, Dec 4: the old database was swapped in under newer code as it was,
+    and every page, the login page included, was a 500."""
+    import os
+    import sqlite3
+    import subprocess
+    import sys
+    repo, db = _repo_root(), tmp_path / 'db-20261203-020000.sqlite3'
+    env = {**os.environ, 'TIMEZONE': 'America/Los_Angeles'}
+    made = subprocess.run([sys.executable, '-c', (
+        'import sys, os\nos.environ["DJANGO_SETTINGS_MODULE"] = "murphys_bench.settings"\n'
+        'from django.conf import settings\nsettings.DATABASES["default"]["NAME"] = sys.argv[1]\n'
+        'import django\ndjango.setup()\nfrom django.core.management import call_command\n'
+        'call_command("migrate", "core", "0122", verbosity=0)\n'
+        'from django.db import connection\n'
+        'from django.db.migrations.executor import MigrationExecutor\n'
+        'state = MigrationExecutor(connection).loader.project_state([("core", "0122_inbound_retry_copy")])\n'
+        'state.apps.get_model("core", "SiteSettings").objects.update_or_create('
+        'pk=1, defaults={"company_name": "Acme Repair"})\n'), str(db)],
+        cwd=repo, env=env, capture_output=True, text=True)
+    assert made.returncode == 0, made.stderr
+    bundled = tmp_path / '.env'
+    bundled.write_text('TIMEZONE=America/Denver\nSECRET_KEY=from-the-backup\n')
+
+    def step():
+        return subprocess.run([sys.executable, '-', str(db), str(bundled), '0'], input=_restore_upgrade_step(),
+                              cwd=repo, env=env, capture_output=True, text=True)
+
+    def read(sql):
+        con = sqlite3.connect(db)
+        try:
+            return con.execute(sql).fetchall()
+        finally:
+            con.close()
+    assert 'time_zone' not in [r[1] for r in read('PRAGMA table_info(site_settings)')]
+    run = step()
+    assert run.returncode == 0, run.stderr
+    # The zone the shop was backed up with, not the one this server is on.
+    assert read('SELECT company_name, time_zone FROM site_settings') == [('Acme Repair', 'America/Denver')]
+    assert step().returncode == 0, 'a backup that is already up to date'
+
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO django_migrations (app, name, applied) VALUES ('core', '9999_future', '2030-01-01')")
+    con.commit()
+    con.close()
+    run = step()
+    assert run.returncode != 0 and 'Update first, then restore it' in run.stderr
+
+
+def test_restore_updates_the_copy_before_it_touches_anything_live():
+    src = (_repo_root() / 'scripts' / 'restore.sh').read_text()
+    upgrade, stop = src.index('# 2b)'), src.index('" stop murphys-bench')
+    swap = src.index('cp -p "$WORK/$SNAPNAME" "$APP/db.sqlite3"')
+    assert upgrade < stop < swap
+    assert src.index('but no .env in archive') < stop, 'this used to fail after the database was replaced'
+    assert 'http://127.0.0.1/account/login/' in src

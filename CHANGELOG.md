@@ -22,6 +22,10 @@ the Unreleased entries move under that version and prod gets a single update.
 - A record's History, MB's log, the data export, and the last backup, update and restore times show the shop's time.
 - The restore list reads backup times by the server's clock, so they are right when it differs from the shop's time zone.
 - "Keep newest N" never deletes the backup it just made, even if the server's clock was set back.
+- Only one backup runs at a time. A scheduled backup and "Back up now" could overlap.
+- Restoring a backup from before an update brings its database up to the installed version first. It used to leave every page on an error.
+- A sale in the last second of the day counts in Reports. It was on no day at all.
+- The admin change log and the credential and MFA records show the shop's time.
 
 ## v0.19.0 — 2026-11-08
 

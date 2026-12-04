@@ -26,6 +26,7 @@ from pathlib import Path
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.db.models import DateTimeField
 from django.utils import timezone
 from django.utils.dateformat import format as date_format
 
@@ -119,16 +120,27 @@ def server_timezone():
 
 def clock_mismatch():
     """None when the server's clock keeps the shop's time. Otherwise what it reads now
-    and the command that puts it right. Compares the hours through a whole year, not the
-    names: Tijuana and Los Angeles agree, Phoenix and Denver only do in winter."""
+    and the command that puts it right. Compares every hour of a year, not the names:
+    Tijuana and Los Angeles agree, Phoenix and Denver only do in winter."""
     shop, server, now = shop_timezone(), server_timezone(), timezone.now()
-    weeks = (now + timedelta(weeks=n) for n in range(53))
-    if all(w.astimezone(shop).utcoffset() == w.astimezone(server).utcoffset() for w in weeks):
+    hours = (now + timedelta(hours=n) for n in range(366 * 24))
+    if all(h.astimezone(shop).utcoffset() == h.astimezone(server).utcoffset() for h in hours):
         return None
     there = now.astimezone(server)
     return {'reads': f'{date_format(there, "g:i A")} {there.tzname()}',
             'shop_reads': date_format(now.astimezone(shop), 'g:i A'),
             'command': f'sudo timedatectl set-timezone {shop}'}
+
+
+def day_start(day):
+    """The first moment of a shop day."""
+    return timezone.make_aware(datetime(day.year, day.month, day.day))
+
+
+def day_end(day):
+    """The last moment of a shop day, for a range that includes both ends. Worked back
+    from the next midnight: 23:59:59 leaves out the day's last second."""
+    return day_start(day + timedelta(days=1)).astimezone(dt_timezone.utc) - timedelta(microseconds=1)
 
 
 def stored_time(value):
@@ -144,6 +156,16 @@ def stored_time(value):
     if timezone.is_naive(stamp):
         stamp = stamp.replace(tzinfo=dt_timezone.utc)
     return date_format(timezone.localtime(stamp), 'M j, Y g:i A')
+
+
+def local_changes(model, changes):
+    """A change-log entry's changes with its times on the shop's clock. By the field's
+    type, never by how the text looks: a subject can look like a time."""
+    if model is None:
+        return changes
+    times = {f.name for f in model._meta.get_fields() if isinstance(f, DateTimeField)}
+    return {field: [stored_time(v) for v in values] if field in times and isinstance(values, list) else values
+            for field, values in (changes or {}).items()}
 
 
 def time_zone_choices(current=None):
