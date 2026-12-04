@@ -23,6 +23,7 @@ import os
 import shutil
 import tarfile
 import tempfile
+from datetime import datetime
 
 from django.apps import apps
 from django.conf import settings
@@ -109,7 +110,10 @@ class Command(ShopTimeCommand):
                                 val = getattr(obj, f.attname, '')
                                 out.append(REDACTED if val else '')
                             else:
-                                out.append(f.value_from_object(obj))
+                                val = f.value_from_object(obj)
+                                if isinstance(val, datetime):
+                                    val = timezone.localtime(val)
+                                out.append(val)
                         writer.writerow(out)
                         rows += 1
                 total_rows += rows
@@ -171,7 +175,8 @@ class Command(ShopTimeCommand):
             '',
             'CSV notes:',
             '  - Foreign keys are exported as the related row id (column ends in _id).',
-            '  - Timestamps are in UTC (they end in +00:00). Plain dates are the shop\'s own.',
+            f'  - Dates and times are the shop\'s own ({timezone.get_current_timezone_name()}). Times end',
+            '    with the hours from UTC, such as -08:00, so another system can read them exactly.',
             '',
             'Row counts:',
         ]

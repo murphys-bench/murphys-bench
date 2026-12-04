@@ -23270,6 +23270,29 @@ def test_maintenance_statuses_show_the_shops_time(pacific, name, key, state):
     assert 'Dec 3, 2026 6:30 PM' in body and 'UTC' not in body
 
 
+@pytest.mark.django_db
+def test_the_data_export_is_in_the_shops_time(tmp_path, client_obj, at, pacific):
+    import csv
+    import io
+    import tarfile
+    from django.core.management import call_command
+    stamp = at('2026-12-04T02:30')
+    ticket = Ticket.objects.create(client=client_obj, subject='S', description='D')
+    Ticket.objects.filter(pk=ticket.pk).update(created_at=stamp, closed_at=None)
+    call_command('export_data', output=str(tmp_path), no_media=True, stdout=io.StringIO())
+    archive = next(tmp_path.glob('mb-export-*.tar.gz'))
+    assert archive.name == 'mb-export-20261203-183000.tar.gz'
+    with tarfile.open(archive) as tar:
+        def read(name):
+            return tar.extractfile(f'mb-export-20261203-183000/{name}').read().decode()
+        row = next(csv.DictReader(io.StringIO(read('csv/Ticket.csv'))))
+        readme = read('README.txt')
+        everything = ''.join(read(m.name.split('/', 1)[1]) for m in tar.getmembers() if m.name.endswith('.csv'))
+    assert (row['created_at'], row['closed_at']) == ('2026-12-03 18:30:00-08:00', '')
+    assert '+00:00' not in everything
+    assert 'America/Los_Angeles' in readme
+
+
 def test_server_clock_is_utc_when_the_server_names_no_zone(monkeypatch, tmp_path):
     from datetime import datetime, timedelta
     from core import shop_time
