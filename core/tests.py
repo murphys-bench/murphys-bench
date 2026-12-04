@@ -23989,7 +23989,7 @@ class _PretendServer:
                 if k not in ('TIMEZONE', 'DJANGO_SETTINGS_MODULE', 'MB_LOG_FILE', 'ALLOWED_HOSTS', 'TZ', 'PYTHONPATH',
                              'SECRET_KEY', 'FIELD_ENCRYPTION_KEY', 'DEBUG')}
         return {**keep, 'PATH': f'{self.stubs}:{_flock_on_path(self.folder)}', 'RESTORE_YES': '1',
-                'RESTORE_TRIES': '2', 'MB_TEST': str(self.folder), **extra}
+                'RESTORE_TRIES': '2', 'RESTORE_PAUSE': '0', 'MB_TEST': str(self.folder), **extra}
 
     def start(self, *options, **extra):
         import subprocess
@@ -24188,6 +24188,19 @@ def test_a_restore_goes_back_when_the_sign_in_page_stops_loading(server):
     answer.write_text('case "$*" in *:8001*Forwarded-Proto*|*Forwarded-Proto*:8001*) printf 200 ;; *) printf 301 ;; esac\n')
     run, out = server.restore()
     assert run.returncode == 0 and server.looks() == 'restored', out
+
+
+@pytest.mark.parametrize('refusals, works', [(1, True), (2, False)])
+def test_a_service_that_will_not_start_is_asked_again_and_then_gone_back_from(server, refusals, works):
+    """systemd turns down a start that comes too soon after the last few."""
+    (server.stubs / 'sudo').write_text(
+        '#!/bin/bash\nif [ "$2" = start ] && [ "$(grep -c refused "$MB_TEST/service")" -lt ' + str(refusals) + ' ]; then\n'
+        '  echo refused >> "$MB_TEST/service"; exit 1\nfi\necho "$2" >> "$MB_TEST/service"\n')
+    run, out = server.restore()
+    assert (run.returncode == 0) == works, out
+    assert server.looks() == ('restored' if works else 'live') and server.service()[-1] == 'start'
+    if not works:
+        assert 'did not start with the restored data. Your data was put back' in out
 
 
 def test_a_restore_is_kept_when_mb_was_already_down(server):

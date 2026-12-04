@@ -50,6 +50,15 @@ log()  { echo "$(date '+%F %T') restore: $*"; }
 fail() { WHY="$*"; exit 1; }
 there() { [ -e "$1" ] || [ -L "$1" ]; }
 
+# systemd refuses a service more than 5 starts in 10 seconds, whoever asked for them. Wait that
+# out and ask once more before giving up.
+start_mb() {
+    sudo "$SYSTEMCTL" start murphys-bench && return 0
+    echo "  it did not start; trying once more in ${RESTORE_PAUSE:-11} seconds" >&2
+    sleep "${RESTORE_PAUSE:-11}"
+    sudo "$SYSTEMCTL" start murphys-bench
+}
+
 # Rename $1 to $2, which must not exist (mv would move it INTO an existing folder).
 place() {
     if there "$2"; then fail "$2 is in the way."; fi
@@ -97,7 +106,7 @@ finish() {
             rmdir "$SAFE" 2>/dev/null || echo "RESTORE KEPT: $SAFE"
         fi
         if [ "$STOPPED" = 1 ]; then
-            sudo "$SYSTEMCTL" start murphys-bench \
+            start_mb \
                 || outcome="$outcome Murphy's Bench could not be started: run sudo $SYSTEMCTL start murphys-bench"
         fi
     fi
@@ -265,7 +274,7 @@ log "what was live is in $SAFE"
 # 6) Start it and ask for the sign-in page.
 log "starting murphys-bench..."
 STARTED=1
-sudo "$SYSTEMCTL" start murphys-bench || fail "The service did not start with the restored data."
+start_mb || fail "The service did not start with the restored data."
 code=000
 for _ in $(seq 1 "${RESTORE_TRIES:-30}"); do
     code="$(sign_in_page)"
