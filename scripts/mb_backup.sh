@@ -115,14 +115,9 @@ if [ "$STAGING_ONLY" = "0" ]; then
         log "another backup is running; waiting for it to finish"
         flock -w 1200 9 || fail "another backup was still running after 20 minutes"
     fi
-    # Named for when it is taken, not for when it started waiting, and never in the same
-    # second as the run it waited for.
+    # Never in the same second as the run it waited for.
     sleep 1
-    NOW="$(date +%Y%m%d-%H%M%S%z)"
-    TS="${NOW:0:15}"
-    ARCHIVE="$STAGE/mb-backup-$NOW.tar.gz"
 fi
-SNAP="$RUN/db-$TS.sqlite3"
 
 # Not while a restore is replacing the files being copied. Let go before the upload, which
 # can take far longer than a restore should wait.
@@ -130,6 +125,12 @@ command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux)
 [ -e "$APP/logs/maintenance.lock" ] || : > "$APP/logs/maintenance.lock"
 exec 8<"$APP/logs/maintenance.lock"
 flock -s -w 1200 8 || fail "a restore was still running after 20 minutes"
+
+# Named for when it is taken, not for when it started waiting.
+NOW="$(date +%Y%m%d-%H%M%S%z)"
+TS="${NOW:0:15}"
+if [ "$STAGING_ONLY" = "0" ]; then ARCHIVE="$STAGE/mb-backup-$NOW.tar.gz"; fi
+SNAP="$RUN/db-$TS.sqlite3"
 log "=== backup start $TS ==="
 
 # 1) Consistent online snapshot via Python stdlib (safe while app is live)
@@ -183,50 +184,54 @@ fi
 #    At least one must be enabled, and the staged archive is deleted only after
 #    every enabled destination succeeds. A failure keeps the staged file and
 #    fails loud (never lose a run's data).
-# Backup names on stdin, newest first by the moment they were taken. Leaves out $1 and
-# anything MB didn't name, which is then never deleted. A name without an offset is from an
-# older version and goes by this server's clock.
-newest_first(){
+# Which backups to delete: names on stdin, answers on stdout.
+#   to_prune count N JUST_MADE    all but JUST_MADE and the newest N-1 of the others
+#   to_prune age DAYS JUST_MADE   the ones taken more than DAYS days ago, never JUST_MADE
+# By the moment in the name, and only names MB makes: a copy someone renamed to keep is theirs.
+# A name without an offset is from an older version and goes by this server's clock.
+to_prune(){
     "$APP/venv/bin/python" -c '
-import re, sys
+import re, sys, time
 from datetime import datetime
+mode, value, just_made = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 found = []
 for name in sys.stdin.read().split("\n"):
     m = re.fullmatch(r"mb-backup-(\d{8}-\d{6})([+-]\d{4})?\.tar\.gz", name)
-    if not m or name == sys.argv[1]:
+    if not m or name == just_made:
         continue
     try:
         taken = datetime.strptime(m[1] + (m[2] or ""), "%Y%m%d-%H%M%S" + ("%z" if m[2] else ""))
     except ValueError:
         continue
     found.append((taken.timestamp(), name))
-for _, name in sorted(found, reverse=True):
-    print(name)
-' "$1"
+found.sort(reverse=True)
+if mode == "age":
+    old = [name for taken, name in found if taken < time.time() - max(value, 1) * 86400]
+else:
+    old = [name for taken, name in found[max(value, 1) - 1:]]
+print("\n".join(old))
+' "$@"
 }
 
 ship_and_prune(){  # $1=label $2=remote $3=mode $4=value
-    local label="$1" remote="$2" mode="$3" value="$4"
+    local label="$1" remote="$2" mode="$3" value="$4" names old name
     [ -n "$remote" ] || fail "$label enabled but no remote configured"
     [ -x "$RCLONE_BIN" ] || fail "$label enabled but rclone not found at $RCLONE_BIN"
     [ -f "$RCLONE_CONF" ] || fail "$label enabled but $RCLONE_CONF missing"
     "$RCLONE_BIN" --config "$RCLONE_CONF" copy "$ARCHIVE" "$remote" \
         && log "$label ok -> $remote" || fail "$label rclone copy failed"
-    if [ "$mode" = "age" ]; then
-        "$RCLONE_BIN" --config "$RCLONE_CONF" delete --min-age "${value}d" \
-            --include 'mb-backup-*.tar.gz' "$remote" 2>/dev/null || true
-    else
-        # Keep newest N: this one, then the newest N-1 of the others. This one is set aside
-        # first, so nothing about its name or the clock can ever count against it. A failure
-        # here leaves extra copies, never too few, and the backup itself is already safe.
-        "$RCLONE_BIN" --config "$RCLONE_CONF" lsf --files-only --include 'mb-backup-*.tar.gz' \
-            "$remote" 2>/dev/null | newest_first "$(basename "$ARCHIVE")" \
-            | tail -n +"$value" \
-            | while read -r old; do
-                "$RCLONE_BIN" --config "$RCLONE_CONF" deletefile "$remote/$old" 2>/dev/null || true
-              done \
-            || log "WARNING: could not clear out old $label backups"
+    # The backup is safe by now. Anything that goes wrong from here leaves extra copies, never
+    # too few, so it is said and does not fail the run.
+    if ! names="$("$RCLONE_BIN" --config "$RCLONE_CONF" lsf --files-only --include 'mb-backup-*.tar.gz' "$remote" 2>>"$LOG")" \
+        || ! old="$(printf '%s\n' "$names" | to_prune "$mode" "$value" "$(basename "$ARCHIVE")")"; then
+        log "WARNING: could not list the old $label backups, so none were cleared out"
+        return 0
     fi
+    while read -r name; do
+        [ -n "$name" ] || continue
+        "$RCLONE_BIN" --config "$RCLONE_CONF" deletefile "$remote/$name" 2>>"$LOG" \
+            || log "WARNING: could not delete the old $label backup $name"
+    done <<< "$old"
 }
 
 DESTS=()

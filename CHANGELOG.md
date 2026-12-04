@@ -23,11 +23,14 @@ the Unreleased entries move under that version and prod gets a single update.
 - The restore list reads backup times by the server's clock, so they are right when it differs from the shop's time zone.
 - "Keep newest N" never deletes the backup it just made, even if the server's clock was set back.
 - Only one backup runs at a time. A scheduled backup and "Back up now" could overlap.
+- Only one restore, update or install runs at a time.
 - Restoring a backup from before an update brings its database up to the installed version first. It used to leave every page on an error.
-- Restore checks the encryption key against the backup first, and stops if saved passwords would be unreadable. Its old check passed with any key.
-- The copy Restore makes of your current data no longer misses recent work, and background jobs wait while a restore runs.
-- A restore that fails before replacing anything starts MB again, and one whose login page doesn't load is no longer reported as healthy.
+- Restore stops if any saved password in the backup would be unreadable with this server's encryption key. Its old check passed with any key.
+- A restore that fails at any point puts your data back and starts MB again. It counts as done only when the sign-in page loads.
+- A restore also restores the backup schedule. It kept using the old destinations, and a new server made no scheduled backups.
+- What a restore replaces is moved aside whole, so work still in SQLite's side files is kept, and background jobs wait while it runs.
 - Backup names carry the server's offset from UTC, so two can't share a name when the clocks go back, and their times stay right if the server's clock is changed.
+- Clearing out old backups never deletes a file MB didn't name.
 - Saving one Settings card no longer undoes a change someone else saved on another at the same moment.
 - A sale in the last second of the day counts in Reports. It was on no day at all.
 - Reports accepts an end date of 9999-12-31.

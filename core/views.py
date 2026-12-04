@@ -7720,6 +7720,15 @@ SETTINGS_TABS = [
 SETTINGS_CARDS = {'backups': 'maintenance', 'time_zone': 'company'}
 SETTINGS_NAV_TABS = [(key, label) for key, label, _ in SETTINGS_TABS if key not in SETTINGS_CARDS]
 
+
+
+def _settings_url(asked):
+    """The Settings tab that holds `asked`, which comes from the browser. The address is built
+    from MB's own list, never from that text; a name that isn't in it goes to Company."""
+    tab = next((key for key, _, _ in SETTINGS_TABS if key == asked), 'company')
+    return f"{reverse('core:settings')}?tab={SETTINGS_CARDS.get(tab, tab)}"
+
+
 # Groups the flat tab list into labeled, collapsible sidebar sections.
 SETTINGS_TAB_GROUPS = [
     ('Company & Branding', ['company', 'colors', 'display']),
@@ -8050,7 +8059,7 @@ class UpdateTriggerView(SettingsAdminMixin, View):
             return HttpResponse('Forbidden', status=403)
         from . import update_ops
         if not update_ops.request_update():
-            messages.warning(request, 'An update is already in progress.')
+            messages.warning(request, 'An update or a restore is already in progress.')
         return render(request, 'core/partials/update_status.html', _update_status_context())
 
 
@@ -8261,7 +8270,7 @@ class SettingsView(SettingsAdminMixin, View):
         tab = request.POST.get('tab', 'company')
         FormClass = next((fc for key, _, fc in SETTINGS_TABS if key == tab), None)
         if FormClass is None:
-            return redirect(f"{request.path}?tab={tab}")
+            return redirect(_settings_url(tab))
 
         form = FormClass(request.POST, request.FILES, instance=site, prefix=tab)
         if form.is_valid():
@@ -8280,7 +8289,7 @@ class SettingsView(SettingsAdminMixin, View):
                         f'Backup settings saved, but the destination config could not be '
                         f'regenerated: {exc}.',
                     )
-                return redirect(f"{request.path}?tab=maintenance")
+                return redirect(_settings_url('backups'))
             if tab == 'outbound' and not SendingAddress.objects.exists():
                 # First save with an empty address list: seed the default from
                 # the company email so outgoing mail always has a real,
@@ -8293,7 +8302,7 @@ class SettingsView(SettingsAdminMixin, View):
                     messages.info(request, f'Added {seed} as the default sending address '
                                            f'(from Company Info). Edit it below.')
             messages.success(request, 'Settings saved.')
-            return redirect(f"{request.path}?tab={SETTINGS_CARDS.get(tab, tab)}")
+            return redirect(_settings_url(tab))
 
         forms_map = {}
         for key, _, FC in SETTINGS_TABS:

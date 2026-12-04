@@ -21,7 +21,9 @@ an arbitrary path.
 from __future__ import annotations
 
 import datetime
+import fcntl
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -98,6 +100,22 @@ def read_status() -> dict:
 
 def is_running() -> bool:
     return read_status().get('state') == 'running' or trigger_path().exists()
+
+
+def operation_running() -> bool:
+    """Whether an update, a restore or an install is under way, by the lock their scripts hold
+    from start to finish. Not by a status file, which a crash leaves saying "running"."""
+    try:
+        fd = os.open(backup_ops._logs_dir() / 'operation.lock', os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
 
 
 def _remote_for(site, source: str) -> str:
@@ -181,8 +199,8 @@ def request_restore(source: str, name: str) -> None:
         raise ValueError(f'unknown source: {source!r}')
     if not is_valid_archive_name(name):
         raise ValueError(f'not a backup archive name: {name!r}')
-    if is_running():
-        raise ValueError('a restore is already running')
+    if is_running() or operation_running():
+        raise ValueError('an update or another restore is already running')
 
     status_path().write_text(json.dumps({'state': 'requested',
                                          'source': source, 'archive': name}))

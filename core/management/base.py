@@ -5,7 +5,6 @@ Pages get the shop's time zone from ShopTimeZoneMiddleware. Commands never pass 
 middleware, and the timers run several of them all day, so without this the inbound
 email job would date things by .env while the screens go by Settings."""
 import fcntl
-import logging
 import os
 import time
 from contextlib import contextmanager
@@ -14,8 +13,6 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
 from core.shop_time import on_shop_time
-
-log = logging.getLogger('core')
 
 RESTORE_WAIT = 15 * 60  # seconds
 
@@ -27,11 +24,12 @@ def not_during_a_restore():
     the database open across the swap writes to a file that is no longer there."""
     try:
         fd = os.open(settings.MAINTENANCE_LOCK_PATH, os.O_RDONLY | os.O_CREAT, 0o664)
-    except OSError:
-        # Better to fetch the mail than to stop over a lock file someone made as root.
-        log.exception('Could not open %s; running without it', settings.MAINTENANCE_LOCK_PATH)
-        yield
-        return
+    except OSError as exc:
+        # Not run without it: the next timer run tries again, and a write in the middle of a
+        # restore can't be taken back.
+        raise CommandError(f'Could not open {settings.MAINTENANCE_LOCK_PATH} ({exc.strerror}), so this cannot '
+                           'tell whether a restore is running. Not starting. That file should belong to the '
+                           "user Murphy's Bench runs as.") from exc
     try:
         end = time.monotonic() + RESTORE_WAIT
         while True:
