@@ -23817,11 +23817,14 @@ def pretend_server(tmp_path):
     made = subprocess.run([app / 'venv' / 'bin' / 'python', 'manage.py', 'migrate', '--noinput'], cwd=app, env=env,
                           capture_output=True, text=True)
     assert made.returncode == 0, made.stderr
+    (app / 'protected' / 'kept').mkdir()
+    (app / 'protected' / 'kept' / 'photo.jpg').write_text('in the backup')
     archive = app / 'backups' / 'mb-backup-20261203-020000-0800.tar.gz'
     with tarfile.open(archive, 'w:gz') as tar:
         tar.add(app / 'db.sqlite3', 'db-20261203-020000.sqlite3')
         for name in ('.env', 'protected', 'media'):
             tar.add(app / name, name)
+    (app / 'protected' / 'since.jpg').write_text('added since')
     live = sqlite3.connect(app / 'db.sqlite3', check_same_thread=False)
     live.execute('PRAGMA journal_mode=WAL')
     live.execute('CREATE TABLE recent (note TEXT)')
@@ -23848,7 +23851,9 @@ def test_the_copy_made_before_a_restore_has_everything(pretend_server):
     assert run.returncode == 0, out
     safe = next((pretend_server.app / 'backups').glob('pre-restore-*'))
     assert _rows(safe / 'db.sqlite3', 'SELECT count(*) FROM recent') == [(1,)]
-    assert (safe / '.env').exists()
+    assert (safe / '.env').exists() and (safe / 'protected' / 'since.jpg').exists()
+    assert [p.name for p in (pretend_server.app / 'protected').rglob('*.jpg')] == ['photo.jpg']
+    assert not list(pretend_server.app.glob('*.restoring'))
     assert _rows(pretend_server.app / 'db.sqlite3', "SELECT count(*) FROM sqlite_master WHERE name = 'recent'") == [(0,)]
     assert pretend_server.service() == ['stop', 'start']
     assert 'login page: HTTP 200' in out
@@ -23874,15 +23879,19 @@ def test_a_restore_waits_for_a_running_job(pretend_server):
     assert pretend_server.service() == ['stop', 'start']
 
 
-def test_a_restore_that_fails_before_the_swap_puts_mb_back_up(pretend_server):
-    (pretend_server.stubs / 'cp').write_text(
-        '#!/bin/bash\ncase "${@: -1}" in *.restoring) echo "No space left on device" >&2; exit 1 ;; esac\nexec /bin/cp "$@"\n')
-    (pretend_server.stubs / 'cp').chmod(0o755)
+@pytest.mark.parametrize('tool, what', [('cp', 'db.sqlite3'), ('mv', 'media')])
+def test_a_restore_that_fails_before_the_swap_puts_mb_back_up(pretend_server, tool, what):
+    (pretend_server.stubs / tool).write_text(
+        f'#!/bin/bash\ncase "${{@: -1}}" in *{what}.restoring) echo "No space left on device" >&2; exit 1 ;; esac\n'
+        f'exec /bin/{tool} "$@"\n')
+    (pretend_server.stubs / tool).chmod(0o755)
     run = pretend_server.restore()
     out = run.communicate(timeout=120)[0]
     assert run.returncode != 0 and 'Nothing was changed.' in out
     assert pretend_server.service() == ['stop', 'start']
     assert pretend_server.live.execute('SELECT count(*) FROM recent').fetchone() == (1,)
+    assert (pretend_server.app / 'protected' / 'since.jpg').exists()
+    assert not list(pretend_server.app.glob('*.restoring'))
 
 
 def test_a_restore_fails_when_the_login_page_does_not_load(pretend_server):

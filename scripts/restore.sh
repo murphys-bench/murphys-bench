@@ -67,7 +67,7 @@ WORK="$(mktemp -d "$APP/backups/restore-stage-XXXXXX")"
 STOPPED=0; SWAPPING=0
 cleanup() {
     local rc=$?
-    rm -rf "$WORK" "$APP/db.sqlite3.restoring"
+    rm -rf "$WORK" "$APP/db.sqlite3.restoring" "$APP/protected.restoring" "$APP/media.restoring"
     # Failed after stopping the app but before replacing anything: what was live is intact,
     # so put it back in service.
     if [ "$STOPPED" = 1 ] && [ "$SWAPPING" = 0 ]; then
@@ -247,14 +247,25 @@ log "current state saved to $SAFE"
 #    DB: copied in beside the live one and then renamed over it, so there is never half a
 #    database. The old one's side files go first, or SQLite would replay them over this one.
 cp -p "$WORK/$SNAPNAME" "$APP/db.sqlite3.restoring" || fail "DB copy-in failed. Nothing was changed."
+#    Attachments and media the same way: anything that can run out of disk happens first, and
+#    what is left is renames.
+for d in protected media; do
+    rm -rf "$APP/$d.restoring"
+    if [ -d "$WORK/$d" ]; then mv "$WORK/$d" "$APP/$d.restoring" || fail "$d/ copy-in failed. Nothing was changed."; fi
+done
 SWAPPING=1
 rm -f "$APP/db.sqlite3-wal" "$APP/db.sqlite3-shm" "$APP/db.sqlite3-journal"
 mv -f "$APP/db.sqlite3.restoring" "$APP/db.sqlite3" || fail "DB swap failed (current state preserved in $SAFE)"
 log "database restored"
 
 #    Attachments + media: replace wholesale.
-if [ -d "$WORK/protected" ]; then rm -rf "$APP/protected"; cp -a "$WORK/protected" "$APP/protected"; log "protected/ restored"; fi
-if [ -d "$WORK/media" ];     then rm -rf "$APP/media";     cp -a "$WORK/media"     "$APP/media";     log "media/ restored";     fi
+for d in protected media; do
+    if [ -d "$APP/$d.restoring" ]; then
+        rm -rf "${APP:?}/$d"
+        mv "$APP/$d.restoring" "$APP/$d" || fail "$d/ swap failed (current state preserved in $SAFE)"
+        log "$d/ restored"
+    fi
+done
 
 if [ "$WITH_ENV" = 1 ]; then
     cp -p "$WORK/.env" "$APP/.env"
