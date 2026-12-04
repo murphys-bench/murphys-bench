@@ -51,7 +51,7 @@ case "$SOURCE" in
 esac
 
 # Re-validate independently of the caller. Same pattern as restore_ops.ARCHIVE_RE.
-if ! printf '%s' "$NAME" | grep -Eq '^(mb-backup|preupdate)-[0-9]{8}-[0-9]{6}\.tar\.gz$'; then
+if ! printf '%s' "$NAME" | grep -Eq '^(mb-backup|preupdate)-[0-9]{8}-[0-9]{6}([+-][0-9]{4})?\.tar\.gz$'; then
     finish failed "refused: '${NAME}' is not a backup archive name"
 fi
 
@@ -92,8 +92,11 @@ write_status running "restoring from $NAME"
 
 # RESTORE_YES skips the interactive confirmation; the UI already gated it.
 # restore.sh decides for itself whether the bundled .env is needed.
+touch "$APP/logs/restore.log"
+BEFORE="$(wc -c < "$APP/logs/restore.log")"
 if RESTORE_YES=1 "$APP/scripts/restore.sh" "$ARCHIVE" >>"$APP/logs/restore.log" 2>&1; then
     finish succeeded "restored from $NAME"
 else
-    finish failed "restore failed — see logs/restore.log. The pre-restore copy is under backups/."
+    WHY="$(tail -c "+$((BEFORE + 1))" "$APP/logs/restore.log" | sed -n 's/^RESTORE FAILED: //p' | tail -1)"
+    finish failed "${WHY:-see logs/restore.log. The pre-restore copy, if it got that far, is under backups/.}"
 fi

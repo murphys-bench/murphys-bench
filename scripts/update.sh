@@ -159,7 +159,7 @@ done
 #    deletes the local copy). --staging-only builds a verified local tarball and
 #    keeps it, needing no configured destination. If this fails, nothing changed.
 log "snapshotting before update (rollback point)..."
-BACKUP_TARBALL="$APP/backups/preupdate-$(date +%Y%m%d-%H%M%S).tar.gz"
+BACKUP_TARBALL="$APP/backups/preupdate-$(date +%Y%m%d-%H%M%S%z).tar.gz"
 "$APP/scripts/mb_backup.sh" --staging-only "$BACKUP_TARBALL" \
     || fail "pre-update snapshot failed — aborting, nothing was changed"
 [ -f "$BACKUP_TARBALL" ] || fail "could not create the pre-update rollback tarball — aborting before any change"

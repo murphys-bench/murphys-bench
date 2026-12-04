@@ -3,16 +3,19 @@
 #
 #   scripts/restore.sh backups/mb-backup-YYYYMMDD-HHMMSS.tar.gz
 #   scripts/restore.sh <tarball> --with-env     # also restore the bundled .env (fresh-box DR)
+#   scripts/restore.sh <tarball> --without-key  # the backup's encryption key is lost for good:
+#                                               # restore the rest, saved passwords unreadable
 #
 # Restores the SQLite database + protected/ (attachments) + media/. By DEFAULT it does
 # NOT touch your live .env, so a same-box rollback keeps the current secrets (incl. the
 # FIELD_ENCRYPTION_KEY). Pass --with-env to also restore the bundled .env when rebuilding
 # on a fresh machine.
 #
-# Before swapping anything in, it (1) integrity-checks the restored DB, (2) runs this
-# version's migrations on that copy, so a backup from before an update works with the code
-# that is here now, and (3) snapshots the CURRENT db/protected/media/.env to
-# backups/pre-restore-<ts>/ — so the restore is itself reversible. Run as the app user. The only privileged step is the
+# Before swapping anything in, it (1) integrity-checks the restored DB, (2) checks that the
+# encryption key opens the passwords saved in it, (3) runs this version's migrations on that
+# copy, so a backup from before an update works with the code that is here now, (4) waits for
+# background jobs and keeps new ones out, and (5) snapshots the CURRENT db/protected/media/.env
+# to backups/pre-restore-<ts>/ — so the restore is itself reversible. Run as the app user. The only privileged step is the
 # service stop/start (already passwordless for this unit).
 #
 # Automation hook: set RESTORE_YES=1 to skip the interactive confirmation (used by
@@ -38,14 +41,17 @@ fail() { echo "RESTORE FAILED: $*" >&2; exit 1; }
 ARCHIVE="${1:-}"
 # WITH_ENV: 1 = restore the bundled .env, 0 = keep the live one, auto = decide below.
 WITH_ENV=auto
-case "${2:-}" in
-    --with-env)    WITH_ENV=1 ;;
-    --keep-env)    WITH_ENV=0 ;;
-    '')            ;;
-    *)             fail "unknown option: $2" ;;
-esac
+WITHOUT_KEY=0
+for opt in "${@:2}"; do
+    case "$opt" in
+        --with-env)    WITH_ENV=1 ;;
+        --keep-env)    WITH_ENV=0 ;;
+        --without-key) WITHOUT_KEY=1 ;;
+        *)             fail "unknown option: $opt" ;;
+    esac
+done
 
-[ -n "$ARCHIVE" ] || fail "usage: scripts/restore.sh <backup.tar.gz> [--with-env|--keep-env]"
+[ -n "$ARCHIVE" ] || fail "usage: scripts/restore.sh <backup.tar.gz> [--with-env|--keep-env] [--without-key]"
 [ -f "$ARCHIVE" ]  || fail "no such tarball: $ARCHIVE"
 [ -f manage.py ]   || fail "no manage.py in $APP — wrong directory?"
 
@@ -58,7 +64,19 @@ log "found DB snapshot: $SNAPNAME"
 
 # 2) Extract to a temp staging dir and integrity-check the DB BEFORE touching anything live.
 WORK="$(mktemp -d "$APP/backups/restore-stage-XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+STOPPED=0; SWAPPING=0
+cleanup() {
+    local rc=$?
+    rm -rf "$WORK" "$APP/db.sqlite3.restoring"
+    # Failed after stopping the app but before replacing anything: what was live is intact,
+    # so put it back in service.
+    if [ "$STOPPED" = 1 ] && [ "$SWAPPING" = 0 ]; then
+        log "nothing was replaced; starting murphys-bench again"
+        sudo "$SYSTEMCTL" start murphys-bench || echo "  could not start it: sudo $SYSTEMCTL start murphys-bench" >&2
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
 tar -xzf "$ARCHIVE" -C "$WORK" || fail "extract failed"
 [ -s "$WORK/$SNAPNAME" ] || fail "extracted DB snapshot missing/empty"
 
@@ -92,7 +110,7 @@ if [ "$WITH_ENV" = auto ]; then
     fi
 fi
 if [ "$WITH_ENV" = 1 ] && [ ! -f "$WORK/.env" ]; then
-    fail "--with-env given but no .env in archive — nothing changed"
+    fail "--with-env given but there is no .env in the archive. Nothing was changed."
 fi
 
 # 2b) Bring the STAGED copy up to this version. A backup from before an update lacks the
@@ -100,10 +118,17 @@ fi
 #     500, the login page included. Done on the copy while the app is still up: if it
 #     fails, nothing live has been touched.
 log "bringing the restored database up to this version..."
-"$APP/venv/bin/python" - "$WORK/$SNAPNAME" "$WORK/.env" "$WITH_ENV" <<"PY" || fail "this backup could not be brought up to the installed version — aborting, nothing changed"
+"$APP/venv/bin/python" - "$WORK/$SNAPNAME" "$WORK/.env" "$WITH_ENV" "$WITHOUT_KEY" "$WORK" <<"PY" || fail "$(cat "$WORK/why" 2>/dev/null || echo "This backup could not be brought up to the installed version.") Nothing was changed."
 import os, sqlite3, sys, zoneinfo
 from pathlib import Path
-db, bundled_env, with_env = sys.argv[1:4]
+db, bundled_env, with_env, without_key, work = sys.argv[1:6]
+
+
+def refuse(why):
+    # Kept in a file as well: the Restore panel shows this sentence.
+    Path(work, "why").write_text(why)
+    sys.exit(1)
+
 
 from decouple import RepositoryEnv
 bundled = RepositoryEnv(bundled_env).data if Path(bundled_env).is_file() else {}
@@ -131,8 +156,22 @@ loader = MigrationLoader(connection)
 newer = sorted(name for app, name in loader.applied_migrations
                if app == "core" and (app, name) not in loader.disk_migrations)
 if newer:
-    sys.exit("This backup is from a newer version of Murphy's Bench than the one installed "
-             "here. Update first, then restore it. (unknown: %s)" % ", ".join(newer))
+    refuse("This backup is from a newer version of Murphy's Bench than the one installed "
+           "here. Update first, then restore it. (Unknown here: %s.)" % ", ".join(newer))
+
+# Before migrating: a migration that moves a secret reads it and saves it again, and with
+# the wrong key that turns it into something neither key opens in one step.
+from core.key_check import count_secrets
+opened, shut = count_secrets(db, settings.FIELD_ENCRYPTION_KEY)
+verdict = "none" if not opened + shut else "wrong" if not opened else "some" if shut else "ok"
+if verdict == "wrong" and without_key != "1":
+    refuse("The passwords saved in this backup were encrypted with a different key than the "
+           "one this server has. Put that key in .env as FIELD_ENCRYPTION_KEY and restore "
+           "again, or run scripts/restore.sh on the server with --with-env to use the "
+           "backup's own .env. If that key is lost for good, --without-key restores "
+           "everything else.")
+Path(work, "key").write_text("%s %d" % (verdict, shut))
+
 call_command("migrate", interactive=False)
 connection.close()
 
@@ -142,10 +181,10 @@ con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 ok = con.execute("PRAGMA integrity_check").fetchone()[0]
 con.close()
 if ok != "ok":
-    sys.exit("integrity_check failed after migrating: %s" % ok)
+    refuse("The database failed its integrity check after being updated (%s)." % ok)
 wal = Path(db + "-wal")
 if wal.exists() and wal.stat().st_size:
-    sys.exit("the migrated copy still has unwritten changes")
+    refuse("The updated copy of the database was not fully written to disk.")
 PY
 log "restored database is up to this version"
 
@@ -160,24 +199,57 @@ if [ "${RESTORE_YES:-0}" != "1" ]; then
     [ "$ans" = "RESTORE" ] || fail "cancelled by user"
 fi
 
-# 4) Stop the app so nothing writes during the swap.
+# 4) Nothing may write from here until the swap is done. Stopping the app leaves the timers
+#    (inbound email, SLA checks, disk check), which open the database on their own. Every
+#    management command holds this lock shared, and so does a backup while it takes its
+#    snapshot, so having it alone means none is running and none can start.
+MLOCK="$APP/logs/maintenance.lock"
+command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux). Nothing was changed."
+[ -e "$MLOCK" ] || : > "$MLOCK"
+exec 8<"$MLOCK"
+if ! flock -n 8; then
+    log "waiting for a background job to finish..."
+    flock -w 300 8 || fail "A backup or another background job is still running after 5 minutes. Try again when it has finished. Nothing was changed."
+fi
 log "stopping murphys-bench..."
-sudo "$SYSTEMCTL" stop murphys-bench || fail "could not stop the service"
+sudo "$SYSTEMCTL" stop murphys-bench || fail "could not stop the service. Nothing was changed."
+STOPPED=1
 
 # 5) Preserve the CURRENT state so this restore is itself reversible.
-TS="$(date +%Y%m%d-%H%M%S)"
-SAFE="$APP/backups/pre-restore-$TS"
-mkdir -p "$SAFE"
-[ -f "$APP/db.sqlite3" ] && cp -p "$APP/db.sqlite3" "$SAFE/"
+SAFE="$APP/backups/pre-restore-$(date +%Y%m%d-%H%M%S%z)"
+mkdir "$SAFE" || fail "could not create $SAFE. Nothing was changed."
+#    Through SQLite, not cp: committed work can still be in the -wal file beside the database,
+#    and a copy of the database file alone leaves it behind. A database too damaged for SQLite
+#    to copy is a reason to be restoring, so that falls back to every one of its files.
+if [ -f "$APP/db.sqlite3" ]; then
+    if ! "$APP/venv/bin/python" - "$APP/db.sqlite3" "$SAFE/db.sqlite3" <<"PY"
+import sqlite3, sys
+src, dst = sqlite3.connect(sys.argv[1], timeout=30), sqlite3.connect(sys.argv[2])
+with dst:
+    src.backup(dst)
+src.close(); dst.close()
+PY
+    then
+        log "the live database could not be copied through SQLite; keeping its files as they are"
+        rm -f "$SAFE/db.sqlite3"
+        cp -p "$APP"/db.sqlite3 "$SAFE/"
+        for side in wal shm journal; do
+            if [ -f "$APP/db.sqlite3-$side" ]; then cp -p "$APP/db.sqlite3-$side" "$SAFE/"; fi
+        done
+    fi
+fi
 [ -d "$APP/protected" ]  && cp -a "$APP/protected"  "$SAFE/"
 [ -d "$APP/media" ]      && cp -a "$APP/media"      "$SAFE/"
 [ -f "$APP/.env" ]       && cp -p "$APP/.env"       "$SAFE/"
 log "current state saved to $SAFE"
 
 # 6) Swap in the restored data.
-#    DB: drop stale WAL/SHM first so SQLite can't replay them over the restored file.
-rm -f "$APP/db.sqlite3-wal" "$APP/db.sqlite3-shm"
-cp -p "$WORK/$SNAPNAME" "$APP/db.sqlite3" || fail "DB copy-in failed (current state preserved in $SAFE)"
+#    DB: copied in beside the live one and then renamed over it, so there is never half a
+#    database. The old one's side files go first, or SQLite would replay them over this one.
+cp -p "$WORK/$SNAPNAME" "$APP/db.sqlite3.restoring" || fail "DB copy-in failed. Nothing was changed."
+SWAPPING=1
+rm -f "$APP/db.sqlite3-wal" "$APP/db.sqlite3-shm" "$APP/db.sqlite3-journal"
+mv -f "$APP/db.sqlite3.restoring" "$APP/db.sqlite3" || fail "DB swap failed (current state preserved in $SAFE)"
 log "database restored"
 
 #    Attachments + media: replace wholesale.
@@ -191,17 +263,17 @@ if [ "$WITH_ENV" = 1 ]; then
 fi
 
 # 7) Restart and health-check (same logic as update.sh: real Host header, 2xx/3xx = alive).
-#    The login page, not /: / redirects there without reading much, and answered 302 while
-#    the login page itself was a 500.
 log "starting murphys-bench..."
 sudo "$SYSTEMCTL" start murphys-bench || fail "service start failed (current state preserved in $SAFE)"
 
 PROBE_HOST="$(grep -E '^ALLOWED_HOSTS=' .env 2>/dev/null | cut -d= -f2- | cut -d, -f1)"
+PROBE_HOST="${PROBE_HOST#.}"     # .example.com allows example.com
+if [ "$PROBE_HOST" = "*" ]; then PROBE_HOST=""; fi
 PROBE_HOST="${PROBE_HOST:-127.0.0.1}"
 code=000
 for _ in $(seq 1 15); do
     if systemctl is-active --quiet murphys-bench; then
-        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Host: $PROBE_HOST" http://127.0.0.1/account/login/ || echo 000)"
+        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Host: $PROBE_HOST" http://127.0.0.1/ || echo 000)"
         case "$code" in 2*|3*) break ;; esac
     fi
     sleep 1
@@ -210,64 +282,35 @@ case "$code" in
     2*|3*) log "app healthy (HTTP $code, Host: $PROBE_HOST)" ;;
     *)     fail "app not healthy after restore (HTTP $code, Host: $PROBE_HOST). Pre-restore state is in $SAFE — to revert: scripts/restore.sh of that copy, or copy it back by hand and restart." ;;
 esac
+#    That says the service answers, not that a page works: / redirects to the login page
+#    without reading much, and with SECURE_SSL_REDIRECT on, everything answers 301. So load
+#    the login page itself, as a visitor over HTTPS would get it.
+"$APP/venv/bin/python" - "$PROBE_HOST" <<"PY" || fail "the app started, but its login page does not load. Pre-restore state is in $SAFE — copy it back by hand and restart."
+import os, sys
+os.environ["DJANGO_SETTINGS_MODULE"] = "murphys_bench.settings"
+import django
+django.setup()
+from django.test import Client
+page = Client(raise_request_exception=False).get("/account/login/", secure=True, headers={"host": sys.argv[1]})
+print("login page: HTTP %s" % page.status_code)
+sys.exit(0 if page.status_code == 200 else 1)
+PY
+log "login page loads"
 
-# 8) FIELD_ENCRYPTION_KEY reminder — the one thing a DB restore can't carry on its own.
+# 8) The encryption key, checked against this backup's own secrets in step 2b. (This used to
+#    read one encrypted field back and call it a match. The wrong key does not raise there, so
+#    it said "matches" every time.)
+read -r KEYCHECK SHUT < "$WORK/key" || true
 echo
 log "DONE."
 echo "  Restored from   : $ARCHIVE"
 echo "  Pre-restore copy: $SAFE  (delete once you've confirmed everything is good)"
 echo
-echo "⚠ ENCRYPTION KEY CHECK"
-echo "  Encrypted fields (device/org credentials, the Invoice Ninja token, mailbox"
-echo "  passwords) only decrypt if FIELD_ENCRYPTION_KEY in .env MATCHES the key that was"
-echo "  in use when this backup was taken."
-
-# Actually TEST it rather than telling the user to watch for garbled credentials.
-# A wrong key does not break the app — it comes up fine and every secret is
-# quietly unreadable, which is exactly the kind of thing nobody notices until
-# they need a password. Reads one populated encrypted field and reports.
-KEYCHECK="$("$APP/venv/bin/python" - <<'PY' 2>/dev/null || echo 'error'
-import os, django
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'murphys_bench.settings')
-django.setup()
-from core.models import Device, OrgCredential, SiteSettings
-
-def probe():
-    for qs, field in (
-        (Device.objects.exclude(device_password=''), 'device_password'),
-        (OrgCredential.objects.exclude(password=''), 'password'),
-        (SiteSettings.objects.exclude(email_password=''), 'email_password'),
-    ):
-        try:
-            row = qs.first()
-        except Exception:
-            return 'fail'
-        if row is None:
-            continue
-        try:
-            getattr(row, field)      # decryption happens on attribute access
-            return 'ok'
-        except Exception:
-            return 'fail'
-    return 'none'
-
-print(probe())
-PY
-)"
-
 case "$KEYCHECK" in
-    ok)   echo "  ✅ Checked: an encrypted field decrypted cleanly — the key matches this backup." ;;
-    none) echo "  ℹ No encrypted values are stored yet, so there was nothing to check." ;;
-    *)    echo
-          echo "  ⛔ ENCRYPTED DATA WILL NOT DECRYPT WITH THE CURRENT KEY."
-          echo "     The restore itself succeeded and the app is running, but every stored"
-          echo "     credential is unreadable: device and org passwords, the Invoice Ninja"
-          echo "     token, mailbox passwords."
-          echo "     Fix: put the FIELD_ENCRYPTION_KEY that was in use when this backup was"
-          echo "     taken into .env (Bitwarden), or re-run with --with-env to use the .env"
-          echo "     bundled in the archive. Then restart: sudo $SYSTEMCTL restart murphys-bench"
-          # Deliberately NOT a failure exit: the data IS restored and re-running
-          # would not help. Undoing a good restore over a key problem would be
-          # the worse outcome, so this is reported loudly and left to the operator.
-          ;;
+    ok)   echo "  ✅ The encryption key opens every password saved in this backup." ;;
+    none) echo "  ℹ No passwords are saved in this backup, so there was no key to check." ;;
+    some) echo "  ⚠ The encryption key opens this backup's passwords, except $SHUT saved with some"
+          echo "    other key. Those were unreadable before this restore too." ;;
+    *)    echo "  ⛔ RESTORED WITHOUT ITS KEY (--without-key). Saved passwords cannot be read: device"
+          echo "    and shop passwords, the Invoice Ninja token, mailbox passwords. Enter them again." ;;
 esac

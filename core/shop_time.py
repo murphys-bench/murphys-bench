@@ -134,13 +134,19 @@ def clock_mismatch():
 
 def day_start(day):
     """The first moment of a shop day."""
-    return timezone.make_aware(datetime(day.year, day.month, day.day))
+    try:
+        return timezone.make_aware(datetime(day.year, day.month, day.day)).astimezone(dt_timezone.utc)
+    except OverflowError:                        # year 1, in a zone ahead of UTC
+        return datetime.min.replace(tzinfo=dt_timezone.utc)
 
 
 def day_end(day):
     """The last moment of a shop day, for a range that includes both ends. Worked back
     from the next midnight: 23:59:59 leaves out the day's last second."""
-    return day_start(day + timedelta(days=1)).astimezone(dt_timezone.utc) - timedelta(microseconds=1)
+    try:
+        return day_start(day + timedelta(days=1)) - timedelta(microseconds=1)
+    except OverflowError:                        # 9999-12-31 has no next day
+        return datetime.max.replace(tzinfo=dt_timezone.utc)
 
 
 def stored_time(value):

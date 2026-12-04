@@ -5152,6 +5152,21 @@ def _can_view_reports(user):
     return _is_admin(user) or user.has_perm_flag('can_view_reports')
 
 
+def _report_range(params):
+    """(first day, last day, first moment, last moment) asked for. No last day, or one that
+    isn't a date, means today; no first day means the 30 days up to the last."""
+    from datetime import date, timedelta
+    try:
+        end_date = date.fromisoformat(params.get('end_date', ''))
+    except ValueError:
+        end_date = timezone.localdate()
+    try:
+        start_date = date.fromisoformat(params.get('start_date', ''))
+    except ValueError:
+        start_date = end_date - timedelta(days=30) if end_date.year > 1 else date.min
+    return start_date, end_date, day_start(start_date), day_end(end_date)
+
+
 class ReportsView(LoginRequiredMixin, View):
     def get(self, request):
         if not _can_view_reports(request.user):
@@ -5166,7 +5181,7 @@ class ReportsView(LoginRequiredMixin, View):
         """Everything the Reports page and the Reports PDF need, from the same
         domain / start_date / end_date parameters. `params` is request.GET for
         the page and request.POST for the PDF, so both show the same numbers."""
-        from datetime import timedelta, date
+        from datetime import timedelta
         from django.db.models import Count, F, Q, Sum
         from django.db.models.functions import TruncDay
 
@@ -5177,19 +5192,7 @@ class ReportsView(LoginRequiredMixin, View):
         if domain not in REPORTS_DOMAINS:
             domain = 'financial'
 
-        # Date range
-        end_date_str = params.get('end_date', '')
-        start_date_str = params.get('start_date', '')
-        try:
-            end_date = date.fromisoformat(end_date_str)
-        except ValueError:
-            end_date = timezone.localdate()
-        try:
-            start_date = date.fromisoformat(start_date_str)
-        except ValueError:
-            start_date = end_date - timedelta(days=30)
-
-        start_dt, end_dt = day_start(start_date), day_end(end_date)
+        start_date, end_date, start_dt, end_dt = _report_range(params)
 
         tickets_in_range = Ticket.objects.filter(created_at__range=(start_dt, end_dt))
 
@@ -5707,19 +5710,8 @@ class ReportsCSVView(LoginRequiredMixin, View):
             raise PermissionDenied
 
         import csv
-        from datetime import timedelta, date
 
-        end_date_str = request.GET.get('end_date', '')
-        start_date_str = request.GET.get('start_date', '')
-        try:
-            end_date = date.fromisoformat(end_date_str)
-        except ValueError:
-            end_date = timezone.localdate()
-        try:
-            start_date = date.fromisoformat(start_date_str)
-        except ValueError:
-            start_date = end_date - timedelta(days=30)
-        start_dt, end_dt = day_start(start_date), day_end(end_date)
+        start_date, end_date, start_dt, end_dt = _report_range(request.GET)
 
         response = HttpResponse(content_type='text/csv')
         response['Content-Disposition'] = f'attachment; filename="report_{report}.csv"'
@@ -8118,6 +8110,7 @@ class RestoreArchivesView(SettingsAdminMixin, View):
         archives, errors = restore_ops.list_archives(site)
         return render(request, 'core/partials/restore_archives.html',
                       {'archives': archives, 'archive_errors': errors,
+                       'old_names': any(not a['has_offset'] for a in archives),
                        **_restore_status_context()})
 
 

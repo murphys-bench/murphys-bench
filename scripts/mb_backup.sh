@@ -22,9 +22,12 @@ DB="$APP/db.sqlite3"
 STAGE="$APP/backups"
 LOG="$APP/logs/backup.log"
 STATUS="$APP/logs/backup-status.json"
-TS="$(date +%Y%m%d-%H%M%S)"
-SNAP="$STAGE/db-$TS.sqlite3"
-ARCHIVE="$STAGE/mb-backup-$TS.tar.gz"
+# The archive's name carries the server's offset from UTC (…-014500-0700). Without it, 1:45 AM
+# happens twice on the night the clocks go back and the second backup overwrites the first,
+# and changing the server's time zone makes every older name read wrong.
+NOW="$(date +%Y%m%d-%H%M%S%z)"
+TS="${NOW:0:15}"
+ARCHIVE="$STAGE/mb-backup-$NOW.tar.gz"
 
 # Arg parsing: --staging-only OUT (local rollback tarball) or --only CSV (dest subset).
 STAGING_ONLY=0
@@ -94,6 +97,12 @@ fail(){ log "BACKUP FAILED: $*"; emit_status failed; hc_ping /fail; exit 1; }
 
 mkdir -p "$STAGE"
 
+# This run's own folder. An update's snapshot and a shipped backup can start in the same
+# second, and sharing one file name, each deleted the other's.
+find "$STAGE" -maxdepth 1 -name 'run-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true   # left by a killed run
+RUN="$(mktemp -d "$STAGE/run-XXXXXX")" || fail "could not create a work folder in $STAGE"
+trap 'rm -rf "$RUN"' EXIT
+
 # One shipped backup at a time. The schedule and "Back up now" are separate services, and
 # each run prunes the destination: two overlapping runs that each keep only their own
 # archive delete each other's, and both report success. Held from here to exit, pruning
@@ -106,11 +115,21 @@ if [ "$STAGING_ONLY" = "0" ]; then
         log "another backup is running; waiting for it to finish"
         flock -w 1200 9 || fail "another backup was still running after 20 minutes"
     fi
-    # Named for when it is taken, not for when it started waiting.
-    TS="$(date +%Y%m%d-%H%M%S)"
-    SNAP="$STAGE/db-$TS.sqlite3"
-    ARCHIVE="$STAGE/mb-backup-$TS.tar.gz"
+    # Named for when it is taken, not for when it started waiting, and never in the same
+    # second as the run it waited for.
+    sleep 1
+    NOW="$(date +%Y%m%d-%H%M%S%z)"
+    TS="${NOW:0:15}"
+    ARCHIVE="$STAGE/mb-backup-$NOW.tar.gz"
 fi
+SNAP="$RUN/db-$TS.sqlite3"
+
+# Not while a restore is replacing the files being copied. Let go before the upload, which
+# can take far longer than a restore should wait.
+command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux)"
+[ -e "$APP/logs/maintenance.lock" ] || : > "$APP/logs/maintenance.lock"
+exec 8<"$APP/logs/maintenance.lock"
+flock -s -w 1200 8 || fail "a restore was still running after 20 minutes"
 log "=== backup start $TS ==="
 
 # 1) Consistent online snapshot via Python stdlib (safe while app is live)
@@ -133,10 +152,13 @@ PY
 log "snapshot ok: $(du -h "$SNAP" | cut -f1)"
 
 # 2) Bundle snapshot + attachments + media + .env (turnkey restore)
-tar -czf "$ARCHIVE" \
+#    Built in this run's folder and moved into place whole, so a half-written archive is
+#    never offered as a restore.
+tar -czf "$RUN/archive.tar.gz" \
     -C "$APP" .env protected media \
-    -C "$STAGE" "db-$TS.sqlite3" || fail "tar failed"
-tar -tzf "$ARCHIVE" >/dev/null 2>&1 || fail "archive verify (tar -t) failed"
+    -C "$RUN" "db-$TS.sqlite3" || fail "tar failed"
+flock -u 8
+tar -tzf "$RUN/archive.tar.gz" >/dev/null 2>&1 || fail "archive verify (tar -t) failed"
 # Confirm the DB snapshot actually landed in the archive by name, rather than
 # guessing from total byte size -- a fixed size floor either false-positives
 # on a legitimately small/fresh install (near-empty DB compresses to a few
@@ -144,8 +166,8 @@ tar -tzf "$ARCHIVE" >/dev/null 2>&1 || fail "archive verify (tar -t) failed"
 # to well under the floor. The non-empty/integrity/table-count checks above
 # already prove the snapshot itself is sound; this proves it made it into
 # the tarball.
-tar -tzf "$ARCHIVE" | grep -qx "db-$TS.sqlite3" || fail "archive missing DB snapshot member"
-rm -f "$SNAP"
+tar -tzf "$RUN/archive.tar.gz" | grep -qx "db-$TS.sqlite3" || fail "archive missing DB snapshot member"
+mv "$RUN/archive.tar.gz" "$ARCHIVE" || fail "could not move the archive to $ARCHIVE"
 ARCHIVE_SIZE="$(du -h "$ARCHIVE" | cut -f1)"
 log "archive ok: $ARCHIVE_SIZE ($ARCHIVE)"
 
@@ -161,6 +183,28 @@ fi
 #    At least one must be enabled, and the staged archive is deleted only after
 #    every enabled destination succeeds. A failure keeps the staged file and
 #    fails loud (never lose a run's data).
+# Backup names on stdin, newest first by the moment they were taken. Leaves out $1 and
+# anything MB didn't name, which is then never deleted. A name without an offset is from an
+# older version and goes by this server's clock.
+newest_first(){
+    "$APP/venv/bin/python" -c '
+import re, sys
+from datetime import datetime
+found = []
+for name in sys.stdin.read().split("\n"):
+    m = re.fullmatch(r"mb-backup-(\d{8}-\d{6})([+-]\d{4})?\.tar\.gz", name)
+    if not m or name == sys.argv[1]:
+        continue
+    try:
+        taken = datetime.strptime(m[1] + (m[2] or ""), "%Y%m%d-%H%M%S" + ("%z" if m[2] else ""))
+    except ValueError:
+        continue
+    found.append((taken.timestamp(), name))
+for _, name in sorted(found, reverse=True):
+    print(name)
+' "$1"
+}
+
 ship_and_prune(){  # $1=label $2=remote $3=mode $4=value
     local label="$1" remote="$2" mode="$3" value="$4"
     [ -n "$remote" ] || fail "$label enabled but no remote configured"
@@ -172,15 +216,16 @@ ship_and_prune(){  # $1=label $2=remote $3=mode $4=value
         "$RCLONE_BIN" --config "$RCLONE_CONF" delete --min-age "${value}d" \
             --include 'mb-backup-*.tar.gz' "$remote" 2>/dev/null || true
     else
-        # Keep newest N: this one, then the newest N-1 of the others by name. This one is
-        # set aside first because names carry the server's clock: set that clock back (UTC
-        # to Pacific is 8 hours) and the newest backup sorts as an old one.
+        # Keep newest N: this one, then the newest N-1 of the others. This one is set aside
+        # first, so nothing about its name or the clock can ever count against it. A failure
+        # here leaves extra copies, never too few, and the backup itself is already safe.
         "$RCLONE_BIN" --config "$RCLONE_CONF" lsf --files-only --include 'mb-backup-*.tar.gz' \
-            "$remote" 2>/dev/null | { grep -vxF "$(basename "$ARCHIVE")" || true; } | sort -r \
+            "$remote" 2>/dev/null | newest_first "$(basename "$ARCHIVE")" \
             | tail -n +"$value" \
             | while read -r old; do
                 "$RCLONE_BIN" --config "$RCLONE_CONF" deletefile "$remote/$old" 2>/dev/null || true
-              done
+              done \
+            || log "WARNING: could not clear out old $label backups"
     fi
 }
 
