@@ -24261,6 +24261,8 @@ def test_one_restore_or_update_at_a_time(server):
                             capture_output=True, text=True)
     assert update.returncode != 0 and 'NOTHING HAS BEEN CHANGED' in update.stderr
     lock.close()
+    # With the lock to itself, that folder can only be from a run that was killed outright.
+    assert server.restore()[0].returncode == 0 and server.leftovers() == []
     # An update that is undoing itself holds the lock, and hands it over.
     run = subprocess.run(['bash', '-c', 'exec 7<logs/operation.lock; flock -n 7; MB_OPERATION_FD=7 bash "$@"', 'x',
                           str(server.app / 'scripts' / 'restore.sh'), str(server.archive)],

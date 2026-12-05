@@ -149,6 +149,8 @@ else
 fi
 
 # 2) Make everything ready, in a folder of this run's own on the app's own disk.
+#    Holding the lock, any other such folder is from a run that was killed outright.
+rm -rf "$APP"/.restore-*
 WORK="$(mktemp -d "$APP/.restore-XXXXXX")"
 NEW="$WORK/new"
 mkdir "$NEW"

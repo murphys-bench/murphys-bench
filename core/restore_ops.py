@@ -204,5 +204,8 @@ def request_restore(source: str, name: str) -> None:
 
     status_path().write_text(json.dumps({'state': 'requested',
                                          'source': source, 'archive': name}))
-    # Written last: its appearance is what starts the one-shot.
-    trigger_path().write_text(json.dumps({'source': source, 'archive': name}))
+    # Last, and all at once: its appearance is what starts the one-shot, which read an empty
+    # request when the file was created first and filled in after.
+    ready = trigger_path().with_name('restore-trigger.new')
+    ready.write_text(json.dumps({'source': source, 'archive': name}))
+    os.replace(ready, trigger_path())
