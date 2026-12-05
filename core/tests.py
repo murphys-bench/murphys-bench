@@ -25666,6 +25666,8 @@ def test_a_cut_off_restore_is_finished_honestly(server, monkeypatch, case):
             status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
             assert rec['step'] == 'telling' and status['state'] == 'failed'
             assert 'could not be started' in status['message'] and 'not finished' in status['message']
+            panel = _panel_says(server, False)            # as the Restore panel shows it (CodeRabbit on #128)
+            assert panel['state'] == 'failed' and 'could not be started' in panel['message'], panel
             restore._write(server.app, {**rec, 'owner': [_a_dead_pid(), restore._boot()]})     # that job has ended
             case_starts = services.count('start')
             monkeypatch.setattr(restore, '_service', lambda verb: services.append(verb) or True)

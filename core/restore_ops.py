@@ -118,8 +118,9 @@ def read_status() -> dict:
     # The lock first: a restore that is finishing removes its record before it lets go, so a record
     # still there once nobody holds the lock is one that was cut off (CodeRabbit on #128).
     if not operation_running():
+        record_file = _base_dir() / 'logs' / 'restore-swap.json'
         try:
-            record = json.loads((_base_dir() / 'logs' / 'restore-swap.json').read_text())
+            record = json.loads(record_file.read_text())
         except FileNotFoundError:
             record = None
         except Exception:
@@ -130,6 +131,12 @@ def read_status() -> dict:
             full = (' The disk has almost no free space left: free some, and it is finished then.'
                     if _disk_full() else '')
             known = record.get('message') or record.get('why') or ''
+            try:
+                if status.get('state') == 'failed' and status_path().stat().st_mtime >= record_file.stat().st_mtime:
+                    # Told after the record was last written (MB could not be started, say): that is newer.
+                    return {**status, 'message': f"{status.get('message', '')}{full}"}
+            except OSError:
+                pass
             return {'state': 'failed', 'kept': record.get('safe', '') if record.get('kept') else '', 'note': '',
                     'at': status.get('at', ''),
                     'message': (f'{known} ' if known else '') + "This restore has not finished. Murphy's Bench "
