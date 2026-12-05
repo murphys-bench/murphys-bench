@@ -174,7 +174,7 @@ log "snapshot ok: $(du -h "$SNAP" | cut -f1)"
 #    Only what it can hold. tar stores a link as a link, so a folder that is one, or files in it
 #    that are, would be missing from every backup, and nobody finds out until the restore.
 for d in protected media; do
-    if [ -L "$APP/$d" ]; then fail "$d/ is a link to $(readlink "$APP/$d"), so a backup would not hold what is in it. Make $d/ a real folder, or mount that storage there."; fi
+    if [ -L "$APP/$d" ]; then fail "$d/ is a link to $(readlink "$APP/$d"), so a backup would not hold what is in it. Make $d/ a real folder on this server's own disk."; fi
     [ -d "$APP/$d" ] || fail "there is no $d/ folder to back up"
     linked="$(find "$APP/$d" -type l 2>/dev/null | head -n 1 || true)"
     [ -z "$linked" ] || fail "$linked is a link, so a backup would not hold what it points to. Put the file itself there."
