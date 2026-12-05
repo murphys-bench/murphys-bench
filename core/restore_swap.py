@@ -9,21 +9,29 @@ themselves. Whoever finds it, with no restore running, puts things right and sta
 
 Standard library only, and no Django: it runs before settings are loaded.
 
-    python -m core.restore_swap begin restore|update WORK SAFE    MB is about to be stopped
+    python -m core.restore_swap begin restore|update WORK SAFE WAS_UP   MB is about to be stopped
     python -m core.restore_swap swap                              the restored data goes live
     python -m core.restore_swap undo                              what was live comes back
     python -m core.restore_swap accept                            the restored data stays
     python -m core.restore_swap end                               what was live is live; forget it
     python -m core.restore_swap recover [--locked]                if there is an unfinished one
     python -m core.restore_swap holds FD                          is it the operation lock, held?
+    python -m core.restore_swap sign-in                           what the sign-in page answers
 
 Phases: `stopped`, nothing renamed, MB not running. `swapping`, anywhere in between. `swapped`,
-all of it in place. Only `swapping` is a mix, and then nothing may open the database.
+all of it in place, and not yet known to work. `accepted`, it stays. Only `swapping` is a mix, and
+then nothing may open the database.
+
+A restore counts when the sign-in page loads, cut off or not. So one that was cut off as `swapped`
+is finished the way it would have been: MB is started, the page is asked for, and what was live comes
+back if it loaded before and doesn't now. MB can't do that to itself while it starts, so then the
+next timer job does.
 """
 import datetime
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -93,8 +101,38 @@ def _rename(source, target):
     _sync_folder(Path(target).parent)
 
 
-def begin(app, kind, work, safe):
-    _write(app, {'phase': 'stopped', 'kind': kind, 'work': str(work), 'safe': str(safe), 'names': []})
+def _boot():
+    try:
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    except OSError:
+        return ''
+
+
+def begin(app, kind, work, safe, was_up=False, owner=None):
+    _write(app, {'phase': 'stopped', 'kind': kind, 'work': str(work), 'safe': str(safe), 'names': [],
+                 'was_up': bool(was_up), 'owner': [owner or os.getpid(), _boot()]})
+
+
+def _owner_is_alive(plan):
+    """Whether the restore that wrote this is still at it, and not somebody putting it right."""
+    pid, boot = plan.get('owner') or (0, '')
+    if not pid or boot != _boot():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def in_the_service():
+    """Whether this is MB itself starting, and not one of its jobs."""
+    try:
+        return 'murphys-bench.service' in Path('/proc/self/cgroup').read_text()
+    except OSError:
+        return False
 
 
 def swap(app):
@@ -141,7 +179,7 @@ def _go_forward(app, plan):
 def undo(app):
     """Every rename that was made, taken back. Safe to run again from wherever it stopped."""
     app, plan = Path(app), read(app)
-    if plan is None or plan['phase'] == 'stopped':
+    if plan is None or plan['phase'] in ('stopped', 'accepted'):
         return
     new, safe = Path(plan['work']) / 'new', Path(plan['safe'])
     if plan['phase'] != 'swapping':
@@ -163,7 +201,7 @@ def undo(app):
     for entry in plan['names']:
         if entry['old'] and not _there(app / entry['name']):
             raise SwapError(f"{entry['name']} could not be found to put back")
-    plan.update(phase='stopped', names=[])
+    plan.update(phase='stopped', names=[], undone=True)
     _write(app, plan)
     _drop_safe(safe)
 
@@ -178,11 +216,17 @@ def _drop_safe(safe):
 
 
 def accept(app):
-    """The restored data stays. run_restore.sh says more when it gets to; this is what is known
-    if it never does."""
+    """The restored data stays. Written down first: from here on people work on it, and nothing may
+    ever take it back. run_restore.sh says more when it gets to; this is what is known if it never
+    does."""
     plan = read(app)
-    if plan['kind'] == 'restore':
-        _tell(app, 'succeeded', 'restored', plan['safe'])
+    try:
+        plan['phase'] = 'accepted'
+        _write(app, plan)
+        if plan['kind'] == 'restore':
+            _tell(app, 'succeeded', 'restored', plan['safe'])
+    except OSError:
+        pass                                     # a full disk: removing the record still works
     end(app)
 
 
@@ -191,46 +235,103 @@ def end(app):
     _sync_folder(journal_path(app).parent)
 
 
-def _start_mb():
-    """The one thing that needs root, by the same rule the scripts use. systemd turns down a
-    sixth start within 10 seconds, so ask twice."""
+def _service(verb):
+    """Needs root, by the same rule the scripts use."""
     systemctl = '/usr/bin/systemctl' if os.path.exists('/usr/bin/systemctl') else '/bin/systemctl'
-    for wait in (float(os.environ.get('RESTORE_PAUSE', 11)), None):
+    try:
+        return subprocess.run(['sudo', '-n', systemctl, verb, 'murphys-bench'], capture_output=True,
+                              timeout=120).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _start_mb():
+    """systemd turns down a sixth start within 10 seconds, so ask twice."""
+    if _service('start'):
+        return True
+    time.sleep(float(os.environ.get('RESTORE_PAUSE', 11)))
+    return _service('start')
+
+
+def sign_in_page(app):
+    """The sign-in page as the running app serves it: '200', or whatever came back instead. Through
+    the web server first. With HTTPS forced that answers 301 before any page is made, so then straight
+    to the app, as the HTTPS proxy in front of it would ask."""
+    def ask(*args):
         try:
-            if subprocess.run(['sudo', '-n', systemctl, 'start', 'murphys-bench'], capture_output=True,
-                              timeout=60).returncode == 0:
-                return True
+            return subprocess.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '10', *args],
+                                  capture_output=True, text=True, timeout=20).stdout.strip()[-3:] or '000'
         except (OSError, subprocess.TimeoutExpired):
-            pass
-        if wait is not None:
-            time.sleep(wait)
+            return '000'
+    host = ''
+    try:
+        for line in (Path(app) / '.env').read_text().splitlines():
+            if line.startswith('ALLOWED_HOSTS='):
+                host = line.partition('=')[2].split(',')[0].strip('"\' ').removeprefix('.')    # .example.com allows example.com
+                break
+    except OSError:
+        pass
+    host = ['-H', f"Host: {host if host not in ('', '*') else '127.0.0.1'}"]
+    code = ask(*host, 'http://127.0.0.1/account/login/')
+    if code == '200':
+        return code
+    try:
+        unit = subprocess.run(['systemctl', 'show', '-p', 'ExecStart', '--value', 'murphys-bench'],
+                              capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        unit = ''
+    found = re.search(r'--bind[ =]([^ ;]+)', unit)
+    bind = found[1] if found else '127.0.0.1:8001'
+    where = (['--unix-socket', bind[5:], 'http://localhost/account/login/'] if bind.startswith('unix:')
+             else [f'http://{bind}/account/login/'])
+    return ask(*host, '-H', 'X-Forwarded-Proto: https', *where)
+
+
+def _wait_for_sign_in(app):
+    for _ in range(int(os.environ.get('RESTORE_TRIES', 30))):
+        if sign_in_page(app) == '200':
+            return True
+        time.sleep(1)
     return False
 
 
 def recover(app):
-    """Put an unfinished one right. Only with the operation lock held."""
+    """Put an unfinished one right. Only with the operation lock held. Its record goes last, after
+    MB is started: cut off again anywhere in here, it is put right again from where it got to."""
     app, plan = Path(app), read(app)
     if plan is None:
         return None
-    kept = ''
+    started = False
     if plan['phase'] == 'swapping' and plan['kind'] == 'update':
         # An update was undoing itself. What is live is what failed, so go on to the data from
         # before it, which goes with the code that is already back.
         _go_forward(app, plan)
     elif plan['phase'] == 'swapping':
         undo(app)
-    if read(app)['phase'] == 'swapped':
-        outcome, kept = 'The restored data is in place.', plan['safe']
+    elif plan['phase'] == 'swapped' and plan['kind'] == 'restore' and plan.get('was_up'):
+        started = _start_mb()
+        if not _wait_for_sign_in(app) and _service('stop'):
+            undo(app)
+            started = False
+    plan = read(app)
+    kept = plan['phase'] in ('swapped', 'accepted')
+    if not started:
+        started = _start_mb()
+    if kept:
+        outcome = 'The restored data is in place.'
     else:
-        outcome = PUT_BACK if plan['phase'] == 'swapping' else 'Nothing was changed.'
+        outcome = PUT_BACK if plan.get('undone') else 'Nothing was changed.'
         _drop_safe(Path(plan['safe']))
-    shutil.rmtree(plan['work'], ignore_errors=True)
-    if not _start_mb():
+    if not started:
         outcome += " Murphy's Bench could not be started: run sudo systemctl start murphys-bench"
     message = f'A restore was cut off in the middle, by a power cut or by being stopped outright. {outcome}'
     with open(app / 'logs' / 'restore.log', 'a') as f:
         f.write(f'{time.strftime("%F %T %z")} restore: {message}\n')
-    _tell(app, 'succeeded' if kept else 'failed', message, kept)
+    if kept:
+        plan.update(phase='accepted')
+        _write(app, plan)
+    _tell(app, 'succeeded' if kept else 'failed', message, plan['safe'] if kept else '')
+    shutil.rmtree(plan['work'], ignore_errors=True)
     end(app)
     return message
 
@@ -269,6 +370,8 @@ def recover_if_needed(app, locked=False, patience=120):
         plan = read(app)
         if plan is None:
             return None
+        if plan['phase'] in ('swapped', 'accepted') and in_the_service():
+            return None                          # whole, and only a job outside can ask for the page
         operation = None if locked else _lock(app, 'operation.lock', 0)
         if locked or operation is not None:
             # Jobs that were already waiting when it was cut off are let go at the same moment.
@@ -281,8 +384,8 @@ def recover_if_needed(app, locked=False, patience=120):
                 os.close(jobs)
                 if operation is not None:
                     os.close(operation)
-        if plan['phase'] != 'swapping':
-            return None
+        if plan['phase'] != 'swapping' and _owner_is_alive(plan):
+            return None                          # the restore is at it, and this moment is no mix
         if time.monotonic() >= until:
             raise SwapError('a restore has been replacing the data for too long')
         time.sleep(0.1)
@@ -306,7 +409,9 @@ def main(args):
     app = Path(__file__).resolve().parent.parent
     try:
         if args[0] == 'begin':
-            begin(app, *args[1:4])
+            begin(app, *args[1:4], was_up=args[4] == '1', owner=os.getppid())
+        elif args[0] == 'sign-in':
+            print(sign_in_page(app))
         elif args[0] == 'holds':
             return 0 if holds(app, int(args[1])) else 1
         elif args[0] == 'recover':

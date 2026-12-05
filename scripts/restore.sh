@@ -205,31 +205,10 @@ if ! flock -n 8; then
     flock -w 300 8 || fail "A backup or another background job is still running after 5 minutes. Try again when it has finished."
 fi
 
-# The sign-in page as the running app serves it: 200, or whatever came back instead. Through the
-# web server first. With HTTPS forced that answers 301 before any page is made, so then straight
-# to the app, as the HTTPS proxy in front of it would ask.
-sign_in_page() {
-    local host code bind
-    host="$(grep -E '^ALLOWED_HOSTS=' "$APP/.env" 2>/dev/null | head -n1 | cut -d= -f2- | cut -d, -f1 | tr -d "\"' " || true)"
-    host="${host#.}"                                  # .example.com allows example.com
-    case "$host" in ''|'*') host=127.0.0.1 ;; esac
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H "Host: $host" http://127.0.0.1/account/login/ || true)"
-    if [ "$code" != 200 ]; then
-        bind="$(systemctl show -p ExecStart --value murphys-bench 2>/dev/null | grep -oE -- '--bind[ =][^ ;]+' | head -n1 | cut -c8- || true)"
-        bind="${bind:-127.0.0.1:8001}"
-        case "$bind" in
-            unix:*) set -- --unix-socket "${bind#unix:}" http://localhost/account/login/ ;;
-            *)      set -- "http://$bind/account/login/" ;;
-        esac
-        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H "Host: $host" -H 'X-Forwarded-Proto: https' "$@" || true)"
-    fi
-    echo "${code:-000}"
-}
-
 # Whether to go back if it does not come up. Not when it was down already (that may be why it is
 # being restored), and never in a rollback, where what is live is what failed.
 WAS_UP=0
-if [ "$FROM_UPDATE" = 0 ] && [ "$(sign_in_page)" = 200 ]; then WAS_UP=1; fi
+if [ "$FROM_UPDATE" = 0 ] && [ "$(swap sign-in)" = 200 ]; then WAS_UP=1; fi
 
 # This run's alone, whatever else was restored in the same second, and for its owner's eyes only.
 SAFE="$(mktemp -d "$(cat "$WORK/safe_parent")/pre-restore-$(date +%Y%m%d-%H%M%S%z)-XXXXXX")"
@@ -238,7 +217,7 @@ if [ "$WITH_ENV" = 0 ] && [ -f "$APP/.env" ]; then cp -p "$APP/.env" "$SAFE/.env
 #    Written down before MB is stopped: killed outright from here on, it is started again by the
 #    next of its own jobs to run.
 BEGUN=1
-swap begin "$([ "$FROM_UPDATE" = 1 ] && echo update || echo restore)" "$WORK" "$SAFE"
+swap begin "$([ "$FROM_UPDATE" = 1 ] && echo update || echo restore)" "$WORK" "$SAFE" "$WAS_UP"
 
 log "stopping murphys-bench..."
 STOPPED=1
@@ -270,7 +249,7 @@ if ! start_mb; then
 fi
 code=000
 for _ in $(seq 1 "${RESTORE_TRIES:-30}"); do
-    code="$(sign_in_page)"
+    code="$(swap sign-in)"
     if [ "$code" = 200 ]; then break; fi
     sleep 1
 done

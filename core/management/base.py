@@ -43,12 +43,15 @@ def not_during_a_restore():
                 time.sleep(0.5)
         # A restore that was killed outright let go of this lock with its work half done, and
         # this command may have been waiting for it since before that began.
-        if restore_swap.read(settings.BASE_DIR) is not None:
+        # Looked at with the lock held, and again after taking it again: another may have begun and
+        # been cut off in between.
+        while restore_swap.read(settings.BASE_DIR) is not None:
             fcntl.flock(fd, fcntl.LOCK_UN)
             try:
                 restore_swap.recover_if_needed(settings.BASE_DIR)
             except restore_swap.SwapError as exc:
                 raise CommandError(f'A restore was cut off in the middle ({exc}). Not starting.') from exc
+            time.sleep(0.1)
             fcntl.flock(fd, fcntl.LOCK_SH)
         yield
     finally:

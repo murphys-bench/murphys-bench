@@ -125,11 +125,13 @@ command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux)
 exec 8<"$APP/logs/maintenance.lock"
 flock -s -w 1200 8 || fail "a restore was still running after 20 minutes"
 # A restore that was cut off in the middle left a mix. Put it right before copying any of it.
-if [ -e "$APP/logs/restore-swap.json" ]; then
+# Looked for with the lock held, and again after taking it again.
+while [ -e "$APP/logs/restore-swap.json" ]; do
     flock -u 8
     (cd "$APP" && venv/bin/python -m core.restore_swap recover) || fail "an earlier restore was cut off in the middle and could not be put right"
+    sleep 1
     flock -s -w 1200 8 || fail "a restore was still running after 20 minutes"
-fi
+done
 
 # One copy of where backups go, for the whole run. The settings can be changed, or restored,
 # while a long upload is under way, and the old backups would then be cleared out of a place this

@@ -19,7 +19,9 @@ cd "$APP"
 
 # With the offset from UTC, so Settings can show the line in the shop's time.
 log()  { echo "$(date '+%F %T %z') update: $*"; }
-fail() { echo "UPDATE FAILED: $*" >&2; exit 1; }
+# Only before anything has changed. Exit 3 says so to the Update panel; 1 is an update that was
+# rolled back, 2 one that could not be.
+fail() { echo "UPDATE FAILED: $*" >&2; exit 3; }
 
 # manual_abort: rollback itself failed — the worst case. Tell the human exactly
 # how to recover by hand, with the backup that can restore the DB.
