@@ -47,8 +47,19 @@ finish() {  # state, message, kept, note
 
 [ -f "$TRIGGER" ] || exit 0
 
-SOURCE="$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1])).get('source',''))" "$TRIGGER" 2>/dev/null || true)"
-NAME="$("$PY"   -c "import json,sys;print(json.load(open(sys.argv[1])).get('archive',''))" "$TRIGGER" 2>/dev/null || true)"
+# The lock first, then the request: at every moment either the request file is there or the lock
+# is held, which is how the app knows that a restore is on its way. Held through the download too.
+mkdir -p logs
+[ -e logs/operation.lock ] || : > logs/operation.lock
+exec 7<logs/operation.lock
+flock -n 7 || finish failed "An update, an install or another restore is running. Try again when it has finished. Nothing was changed."
+# Taken, so that a server that goes down during this does not start it over by itself when it is back.
+REQUEST="$(mktemp)"
+trap 'rm -f "$REQUEST" "${OUT:-}"' EXIT
+mv "$TRIGGER" "$REQUEST"
+
+SOURCE="$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1])).get('source',''))" "$REQUEST" 2>/dev/null || true)"
+NAME="$("$PY"   -c "import json,sys;print(json.load(open(sys.argv[1])).get('archive',''))" "$REQUEST" 2>/dev/null || true)"
 
 case "$SOURCE" in
     local|onsite|offsite) ;;
@@ -99,9 +110,8 @@ write_status running "restoring from $NAME"
 # restore.sh decides for itself whether the bundled .env is needed.
 # What restore.sh has to say to the person is in marked lines at the end of its output.
 OUT="$(mktemp)"
-trap 'rm -f "$OUT"' EXIT
 said() { sed -n "s/^RESTORE $1: //p" "$OUT"; }
-RESTORE_YES=1 "$APP/scripts/restore.sh" "$ARCHIVE" > "$OUT" 2>&1
+MB_OPERATION_FD=7 MB_OPERATION_BY=restore RESTORE_YES=1 "$APP/scripts/restore.sh" "$ARCHIVE" > "$OUT" 2>&1
 rc=$?
 cat "$OUT" >> "$APP/logs/restore.log"
 if [ "$rc" -eq 0 ]; then

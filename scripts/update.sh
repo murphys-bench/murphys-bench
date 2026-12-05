@@ -51,7 +51,7 @@ rollback() {
     "$VENV/python" manage.py collectstatic --noinput >/dev/null   || manual_abort "collectstatic"
     # restore.sh restores the DB (+ protected/ + media/), restarts, and health-checks. It is this
     # box's own data from minutes ago: a password that was unreadable then is no reason to stop.
-    MB_OPERATION_FD=7 RESTORE_YES=1 "$APP/scripts/restore.sh" "$BACKUP_TARBALL" --keep-env --accept-unreadable \
+    MB_OPERATION_FD=7 MB_OPERATION_BY=update RESTORE_YES=1 "$APP/scripts/restore.sh" "$BACKUP_TARBALL" --keep-env --accept-unreadable \
         || manual_abort "DB restore"
     log "ROLLED BACK to $PREV ($PREV_VER) and verified healthy. Original failure: $why"
     exit 1
@@ -66,7 +66,11 @@ command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux)
 mkdir -p logs
 [ -e logs/operation.lock ] || : > logs/operation.lock
 exec 7<logs/operation.lock
-flock -n 7 || fail "a restore or another update is running. NOTHING HAS BEEN CHANGED. Try again when it has finished."
+flock -n 7 || fail "a restore, an install or another update is running. NOTHING HAS BEEN CHANGED. Try again when it has finished."
+# A restore that was cut off in the middle comes first: what is live may be a mix.
+if [ -e logs/restore-swap.json ]; then
+    "$VENV/python" -m core.restore_swap recover --locked || fail "an earlier restore was cut off in the middle and could not be put right. NOTHING HAS BEEN CHANGED."
+fi
 
 # 0) PRE-FLIGHT: never begin an update we cannot finish OR undo.
 #

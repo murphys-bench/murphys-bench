@@ -47,7 +47,7 @@ want(){ [ -z "$ONLY" ] || case "$ONLY" in *",$1,"*) return 0;; *) return 1;; esa
 # in the app (Settings → Maintenance → Backups), which renders backup-config.env
 # and .rclone.conf. This script is deliberately dumb — it just reads them.
 RCLONE_BIN="$APP/bin/rclone"
-RCLONE_CONF="$APP/.rclone.conf"
+RCLONE_CONF=""   # this run's own copy, made below
 
 # App-rendered config (Settings → Maintenance → Backups). Absent on an
 # un-configured box → sensible defaults (no destination → the run fails loud).
@@ -61,8 +61,6 @@ BACKUP_OFFSITE_ENABLED=0
 BACKUP_RCLONE_REMOTE=""
 BACKUP_OFFSITE_RETENTION_MODE="age"
 BACKUP_OFFSITE_RETENTION_VALUE=30
-# shellcheck disable=SC1090
-[ -f "$APP/backup-config.env" ] && . "$APP/backup-config.env"
 
 # healthchecks.io dead-man's-switch (set HEALTHCHECKS_URL in .env to enable; unset = no-op)
 HC_URL="$(grep -E '^HEALTHCHECKS_URL=' "$APP/.env" 2>/dev/null | cut -d= -f2- | tr -d '"' || true)"
@@ -125,6 +123,26 @@ command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux)
 [ -e "$APP/logs/maintenance.lock" ] || : > "$APP/logs/maintenance.lock"
 exec 8<"$APP/logs/maintenance.lock"
 flock -s -w 1200 8 || fail "a restore was still running after 20 minutes"
+# A restore that was cut off in the middle left a mix. Put it right before copying any of it.
+if [ -e "$APP/logs/restore-swap.json" ]; then
+    flock -u 8
+    (cd "$APP" && venv/bin/python -m core.restore_swap recover) || fail "an earlier restore was cut off in the middle and could not be put right"
+    flock -s -w 1200 8 || fail "a restore was still running after 20 minutes"
+fi
+
+# One copy of where backups go, for the whole run. The settings can be changed, or restored,
+# while a long upload is under way, and the old backups would then be cleared out of a place this
+# one never went to. Both files together, under the lock the app changes them with.
+[ -e "$APP/logs/backup-config.lock" ] || : > "$APP/logs/backup-config.lock"
+exec 6<"$APP/logs/backup-config.lock"
+flock -s -w 60 6 || fail "the backup settings were being changed for a whole minute"
+for file in backup-config.env .rclone.conf; do
+    if [ -f "$APP/$file" ]; then (umask 077; cp "$APP/$file" "$RUN/$file") || fail "could not copy $file"; fi
+done
+flock -u 6
+RCLONE_CONF="$RUN/.rclone.conf"
+# shellcheck disable=SC1091
+if [ -f "$RUN/backup-config.env" ]; then . "$RUN/backup-config.env"; fi
 
 # Named for when it is taken, not for when it started waiting.
 NOW="$(date +%Y%m%d-%H%M%S%z)"
@@ -153,6 +171,15 @@ PY
 log "snapshot ok: $(du -h "$SNAP" | cut -f1)"
 
 # 2) Bundle snapshot + attachments + media + .env (turnkey restore)
+#    Only what it can hold. tar stores a link as a link, so a folder that is one, or files in it
+#    that are, would be missing from every backup, and nobody finds out until the restore.
+for d in protected media; do
+    if [ -L "$APP/$d" ]; then fail "$d/ is a link to $(readlink "$APP/$d"), so a backup would not hold what is in it. Make $d/ a real folder, or mount that storage there."; fi
+    [ -d "$APP/$d" ] || fail "there is no $d/ folder to back up"
+    linked="$(find "$APP/$d" -type l 2>/dev/null | head -n 1 || true)"
+    [ -z "$linked" ] || fail "$linked is a link, so a backup would not hold what it points to. Put the file itself there."
+done
+if [ -L "$APP/.env" ]; then fail ".env is a link, so a backup would not hold it. Put the file itself there."; fi
 #    Built in this run's folder and moved into place whole, so a half-written archive is
 #    never offered as a restore.
 tar -czf "$RUN/archive.tar.gz" \
@@ -227,6 +254,8 @@ ship_and_prune(){  # $1=label $2=remote $3=mode $4=value
         log "WARNING: could not list the old $label backups, so none were cleared out"
         return 0
     fi
+    # It has to be there before anything older goes.
+    grep -qxF "$(basename "$ARCHIVE")" <<< "$names" || fail "$label: the new backup is not at $remote after copying it there, so nothing old was cleared out"
     while read -r name; do
         [ -n "$name" ] || continue
         "$RCLONE_BIN" --config "$RCLONE_CONF" deletefile "$remote/$name" 2>>"$LOG" \

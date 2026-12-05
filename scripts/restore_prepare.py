@@ -40,6 +40,19 @@ def check_database(when):
         refuse(f'The database in this backup is damaged ({when}: {result}, {tables} tables).')
 
 
+# Whole, and what it says it is. A link where a file or folder should be is all the backup has of
+# it, and following one could reach live data.
+for name, what in (('db.sqlite3', 'database'), ('protected', 'attachments folder (protected/)'),
+                   ('media', 'media folder (media/)')):
+    path = NEW / name
+    if path.is_symlink() or not (path.is_file() if name == 'db.sqlite3' else path.is_dir()):
+        refuse(f'This backup does not hold the {what}' + (', only a link to it.' if path.is_symlink() else '.'))
+    linked = [] if name == 'db.sqlite3' else [p for p in path.rglob('*') if p.is_symlink()]
+    if linked:
+        refuse(f'This backup holds only links to some files in {name}/, such as {linked[0].relative_to(NEW)}.')
+if (NEW / '.env').is_symlink():
+    refuse('This backup does not hold the settings file (.env), only a link to it.')
+
 check_database('as it was unpacked')
 
 # ── Whose settings ──────────────────────────────────────────────────────────
@@ -139,7 +152,7 @@ elif (NEW / '.env').exists():
 disk = os.lstat(APP).st_dev
 for name in ('protected', 'media'):
     live = APP / name
-    if (NEW / name).exists() and (live.exists() or live.is_symlink()) and os.lstat(live).st_dev != disk:
+    if os.path.lexists(live) and os.lstat(live).st_dev != disk:
         refuse(f'{live} is a disk of its own, so a restore cannot put the backup in its place. Unmount it first.')
 backups = APP / 'backups'
 (WORK / 'safe_parent').write_text(str(backups if backups.is_dir() and os.stat(backups).st_dev == disk else APP))

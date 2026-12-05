@@ -25,7 +25,9 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import backup_ops
@@ -93,13 +95,27 @@ def has_offset(name: str) -> bool:
 
 def read_status() -> dict:
     try:
-        return json.loads(status_path().read_text())
+        status = json.loads(status_path().read_text())
     except Exception:
         return {}
+    if status.get('state') == 'running' and not is_running():
+        # Cut off while it was still getting ready. Had it begun to replace anything, MB would have
+        # put that right before it could show this (core/restore_swap.py), and said so here.
+        status.update(state='failed', kept='', note='', message='It was stopped before it finished getting ready. '
+                                                                'Nothing was changed.')
+    return status
 
 
 def is_running() -> bool:
-    return read_status().get('state') == 'running' or trigger_path().exists()
+    """Asked for, or under way. The lock and not the status file says which: a restore that is
+    killed leaves the file saying "running" for good, and the button stayed shut with it."""
+    if trigger_path().exists():
+        return True
+    try:
+        state = json.loads(status_path().read_text()).get('state')
+    except Exception:
+        return False
+    return state == 'running' and operation_running()
 
 
 def operation_running() -> bool:
@@ -199,13 +215,26 @@ def request_restore(source: str, name: str) -> None:
         raise ValueError(f'unknown source: {source!r}')
     if not is_valid_archive_name(name):
         raise ValueError(f'not a backup archive name: {name!r}')
-    if is_running() or operation_running():
-        raise ValueError('an update or another restore is already running')
+    with _claiming():
+        if is_running() or operation_running():
+            raise ValueError('an update, an install or another restore is already running')
+        status_path().write_text(json.dumps({'state': 'requested', 'source': source, 'archive': name}))
+        # Last, and all at once: its appearance is what starts the one-shot, which read an empty
+        # request when the file was created first and filled in after.
+        ready = trigger_path().with_name(f'restore-trigger.{secrets.token_hex(8)}')
+        ready.write_text(json.dumps({'source': source, 'archive': name}))
+        os.replace(ready, trigger_path())
 
-    status_path().write_text(json.dumps({'state': 'requested',
-                                         'source': source, 'archive': name}))
-    # Last, and all at once: its appearance is what starts the one-shot, which read an empty
-    # request when the file was created first and filled in after.
-    ready = trigger_path().with_name('restore-trigger.new')
-    ready.write_text(json.dumps({'source': source, 'archive': name}))
-    os.replace(ready, trigger_path())
+
+@contextmanager
+def _claiming():
+    """Looking whether one is running and asking for one, as a single step. Two requests in the
+    same moment both saw nothing running, both were written, and either could win."""
+    _logs = backup_ops._logs_dir()
+    _logs.mkdir(parents=True, exist_ok=True)
+    fd = os.open(_logs / 'restore-request.lock', os.O_RDONLY | os.O_CREAT, 0o664)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)

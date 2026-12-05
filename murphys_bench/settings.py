@@ -11,6 +11,12 @@ from decouple import config, Csv
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# Before anything else: a restore that was cut off halfway has left a mix of two databases'
+# files, and this is the one door every process comes through before it opens one.
+from core.restore_swap import before_anything_opens_the_database  # noqa: E402
+
+before_anything_opens_the_database(BASE_DIR)
+
 # Environment and deployment mode
 ENVIRONMENT = config('ENVIRONMENT', default='development')
 # Production-safe default: DEBUG is OFF unless explicitly enabled. Local dev sets

@@ -173,6 +173,9 @@ if command -v flock >/dev/null; then
     [ -e logs/operation.lock ] || : > logs/operation.lock
     exec 7<logs/operation.lock
     flock -n 7 || fail "an update or a restore is running. Nothing was changed. Try again when it has finished."
+    if [ -e logs/restore-swap.json ] && [ -x "$VENV/python" ]; then
+        "$VENV/python" -m core.restore_swap recover --locked || fail "an earlier restore was cut off in the middle and could not be put right"
+    fi
 fi
 
 # 0) Preflight.

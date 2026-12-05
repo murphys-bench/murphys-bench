@@ -8059,7 +8059,7 @@ class UpdateTriggerView(SettingsAdminMixin, View):
             return HttpResponse('Forbidden', status=403)
         from . import update_ops
         if not update_ops.request_update():
-            messages.warning(request, 'An update or a restore is already in progress.')
+            messages.warning(request, 'An update, an install or a restore is already in progress.')
         return render(request, 'core/partials/update_status.html', _update_status_context())
 
 

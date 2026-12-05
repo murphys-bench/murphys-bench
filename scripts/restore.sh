@@ -16,11 +16,13 @@
 #   1. One at a time. A restore, an update and an install hold the same lock from start to finish.
 #   2. Everything is made ready first, in a folder of this run's own, while the app is up:
 #      unpacked, checked, migrated. Nothing live is touched, so any failure changes nothing.
-#   3. Going live is renames on one disk: what is live moves to backups/pre-restore-<ts>/, the
-#      prepared files take its place. Each rename is written down before it is made, so a
-#      failure or a kill at any point is undone in reverse and the app started again.
+#   3. Going live is renames on one disk (core/restore_swap.py): what is live moves to
+#      backups/pre-restore-<ts>/, the prepared files take its place. It is written to disk before
+#      the first rename, so a failure, a kill or a power cut at any point can be put right: here,
+#      or by the next part of MB to start.
 #   4. It counts as restored only when the running app serves its sign-in page. If it did before
-#      and does not now, what was live is put back.
+#      and does not now, what was live is put back. An update undoing itself never goes back: what
+#      is live then is what failed.
 #
 # test_a_restore_that_fails_at_any_step_leaves_mb_as_it_was fails every step in turn.
 #
@@ -43,12 +45,12 @@ cd "$APP"
 
 WHY=""          # the reason, for the last line and the Restore panel
 WORK=""; SAFE=""
-FROM=(); TO=()  # every rename, written down before it is made
-STOPPED=0; STARTED=0; ACCEPTED=0
+BEGUN=0; STOPPED=0; STARTED=0; ACCEPTED=0
 
 log()  { echo "$(date '+%F %T') restore: $*"; }
 fail() { WHY="$*"; exit 1; }
 there() { [ -e "$1" ] || [ -L "$1" ]; }
+swap() { "$APP/venv/bin/python" -m core.restore_swap "$@"; }
 
 # systemd refuses a service more than 5 starts in 10 seconds, whoever asked for them. Wait that
 # out and ask once more before giving up.
@@ -59,32 +61,6 @@ start_mb() {
     sudo "$SYSTEMCTL" start murphys-bench
 }
 
-# Rename $1 to $2, which must not exist (mv would move it INTO an existing folder).
-place() {
-    if there "$2"; then fail "$2 is in the way."; fi
-    FROM+=("$1"); TO+=("$2")
-    mv "$1" "$2"
-}
-
-# Take the renames back, last first, going by what is on disk: one that was written down and
-# never made is left alone.
-undo() {
-    local i ok=0
-    # Once the restored database has been in place, any side files beside it are its own (the
-    # ones that were live went first). Left there, SQLite would replay them over the old one.
-    if [ ! -e "$NEW/db.sqlite3" ]; then
-        rm -f "$APP/db.sqlite3-wal" "$APP/db.sqlite3-shm" "$APP/db.sqlite3-journal" || ok=1
-    fi
-    for (( i=${#FROM[@]}-1; i>=0; i-- )); do
-        if there "${TO[$i]}" && ! there "${FROM[$i]}"; then
-            mv "${TO[$i]}" "${FROM[$i]}" || ok=1
-        elif ! there "${FROM[$i]}"; then
-            echo "  missing: ${FROM[$i]}" >&2; ok=1
-        fi
-    done
-    return "$ok"
-}
-
 finish() {
     local rc=$? outcome=""
     trap - EXIT
@@ -92,23 +68,30 @@ finish() {
     set +e
     if [ "$rc" -ne 0 ] && [ "$ACCEPTED" = 0 ]; then
         outcome="Nothing was changed."
-        if [ "$STARTED" = 1 ]; then sudo "$SYSTEMCTL" stop murphys-bench; fi
-        if [ "${#FROM[@]}" -gt 0 ]; then
-            if undo; then
-                outcome="Your data was put back as it was."
+        if [ "$STARTED" = 1 ] && ! sudo "$SYSTEMCTL" stop murphys-bench; then
+            # It may have the restored database open. Moving that away under it loses work.
+            outcome="Murphy's Bench could not be stopped to put your data back, so the restored data is live."
+            BEGUN=0; STOPPED=0
+            swap end
+            echo "RESTORE KEPT: $SAFE"
+        elif [ "$BEGUN" = 1 ]; then
+            case "$(phase)" in swapping|swapped) outcome="Your data was put back as it was." ;; esac
+            if ! swap undo; then
+                outcome="It could NOT all be put back, and Murphy's Bench is stopped. What was live is in $SAFE. Starting Murphy's Bench tries again to put it back."
+                STOPPED=0; WORK=""
+                echo "RESTORE KEPT: $SAFE"
             else
-                outcome="It could NOT all be put back, and Murphy's Bench is stopped. What was live is in $SAFE."
-                STOPPED=0
+                if [ "$FROM_UPDATE" = 1 ] && [ "$STOPPED" = 1 ]; then
+                    # What is live is what the update left behind, under the code from before it.
+                    outcome="The data from before the update could not be put in place, and Murphy's Bench is stopped."
+                elif [ "$STOPPED" = 1 ]; then
+                    start_mb || outcome="$outcome Murphy's Bench could not be started: run sudo $SYSTEMCTL start murphys-bench"
+                fi
+                swap end
             fi
         fi
-        if [ -n "$SAFE" ] && [ -d "$SAFE" ]; then
-            rm -f "$SAFE/.env.copy"
-            rmdir "$SAFE" 2>/dev/null || echo "RESTORE KEPT: $SAFE"
-        fi
-        if [ "$STOPPED" = 1 ]; then
-            start_mb \
-                || outcome="$outcome Murphy's Bench could not be started: run sudo $SYSTEMCTL start murphys-bench"
-        fi
+        if [ -n "$SAFE" ] && [ -d "$SAFE" ] && [ "$(ls -A "$SAFE")" = ".env.copy" ]; then rm -f "$SAFE/.env.copy"; fi
+        if [ -n "$SAFE" ]; then rmdir "$SAFE" 2>/dev/null; fi
     fi
     if [ "$rc" -ne 0 ]; then
         echo "RESTORE FAILED: ${WHY:-It was interrupted, or a step failed (see the log).}${outcome:+ $outcome}" >&2
@@ -116,6 +99,13 @@ finish() {
     if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
     exit "$rc"
 }
+# It is settled. Nothing after this can make a failure of it, not even being told to stop.
+accept() {
+    ACCEPTED=1
+    trap '' INT TERM HUP
+    swap end || log "could not clear logs/restore-swap.json; the next start of Murphy's Bench will"
+}
+phase() { sed -n 's/.*"phase": "\([a-z]*\)".*/\1/p' "$APP/logs/restore-swap.json" 2>/dev/null; }
 trap finish EXIT
 trap 'exit 143' INT TERM HUP
 
@@ -136,16 +126,22 @@ done
 [ -f manage.py ]   || fail "no manage.py in $APP — wrong directory?"
 command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux)."
 
-# 1) One restore, update or install at a time. update.sh holds the lock already when it rolls
-#    back, and hands its own open file over: locking that again succeeds only if it really holds it.
+# 1) One restore, update or install at a time. update.sh (undoing itself) and run_restore.sh (the
+#    button) hold the lock already and hand over their own open file. Only that very file will do:
+#    it has to be this install's lock, and locking it again has to succeed.
 FROM_UPDATE=0
-if [ "${MB_OPERATION_FD:-}" = 7 ] && flock -n 7 2>/dev/null; then
-    FROM_UPDATE=1
+mkdir -p logs backups
+[ -e logs/operation.lock ] || : > logs/operation.lock
+if [ "${MB_OPERATION_FD:-}" = 7 ] && swap holds 7; then
+    if [ "${MB_OPERATION_BY:-}" = update ]; then FROM_UPDATE=1; fi
+    log "going on under the lock of the ${MB_OPERATION_BY:-restore} that started this"
 else
-    mkdir -p logs backups
-    [ -e logs/operation.lock ] || : > logs/operation.lock
     exec 7<logs/operation.lock
-    flock -n 7 || fail "An update or another restore is running. Try again when it has finished."
+    flock -n 7 || fail "An update, an install or another restore is running. Try again when it has finished."
+fi
+#    One that was cut off in the middle comes first: what is live may be a mix.
+if [ -e logs/restore-swap.json ]; then
+    swap recover --locked || fail "An earlier restore was cut off in the middle and could not be put right (see the log)."
 fi
 
 # 2) Make everything ready, in a folder of this run's own on the app's own disk.
@@ -185,14 +181,6 @@ log "checking the backup and bringing it up to this version..."
 "$APP/venv/bin/python" "$APP/scripts/restore_prepare.py" "$WORK" "$WITH_ENV" "$ACCEPT_UNREADABLE" \
     || fail "$(cat "$WORK/why" 2>/dev/null || echo "This backup could not be brought up to the installed version (see the log).")"
 log "the backup is ready"
-
-# What has to be in place at the end. protected/ and media/ are in every backup MB makes.
-ITEMS=(db.sqlite3)
-for item in protected media .env; do
-    if there "$NEW/$item"; then ITEMS+=("$item"); fi
-done
-# The schedule's files: always replaced, and gone if the restored settings have none.
-CONFIG=(backup-config.env .rclone.conf)
 
 # 3) Destructive-action gate. Skip with RESTORE_YES=1 (automation / update.sh rollback).
 if [ "${RESTORE_YES:-0}" != "1" ]; then
@@ -246,6 +234,11 @@ if [ "$FROM_UPDATE" = 0 ] && [ "$(sign_in_page)" = 200 ]; then WAS_UP=1; fi
 SAFE="$(mktemp -d "$(cat "$WORK/safe_parent")/pre-restore-$(date +%Y%m%d-%H%M%S%z)-XXXXXX")"
 if [ "$WITH_ENV" = 0 ] && [ -f "$APP/.env" ]; then cp -p "$APP/.env" "$SAFE/.env.copy"; fi
 
+#    Written down before MB is stopped: killed outright from here on, it is started again by the
+#    next of its own jobs to run.
+BEGUN=1
+swap begin "$([ "$FROM_UPDATE" = 1 ] && echo update || echo restore)" "$WORK" "$SAFE"
+
 log "stopping murphys-bench..."
 STOPPED=1
 sudo "$SYSTEMCTL" stop murphys-bench || fail "The service could not be stopped."
@@ -259,24 +252,21 @@ for _ in 1 2 3 4 5 6; do
 done
 [ -z "$holders" ] || fail "Another program has the database open (process ${holders% }). Close it and restore again."
 
-# 5) Go live. The database's side files go with it: they hold work that is not in the main file
-#    yet, and SQLite would replay them over the restored one.
-for side in -wal -shm -journal; do
-    if there "$APP/db.sqlite3$side"; then place "$APP/db.sqlite3$side" "$SAFE/db.sqlite3$side"; fi
-done
-for item in "${ITEMS[@]}" "${CONFIG[@]}"; do
-    if there "$APP/$item"; then place "$APP/$item" "$SAFE/$item"; fi
-    if there "$NEW/$item"; then place "$NEW/$item" "$APP/$item"; fi
-done
-for item in "${ITEMS[@]}"; do
-    there "$APP/$item" || fail "$item did not get into place."
-done
+# 5) Go live.
+swap swap || fail "The restored data could not be put in place."
 log "what was live is in $SAFE"
+if [ "$FROM_UPDATE" = 1 ]; then
+    # The data from before the update is back and whole. Whatever happens now, it stays.
+    accept
+fi
 
 # 6) Start it and ask for the sign-in page.
 log "starting murphys-bench..."
 STARTED=1
-start_mb || fail "The service did not start with the restored data."
+if ! start_mb; then
+    [ "$FROM_UPDATE" = 0 ] || fail "The data from before the update is back in place, but Murphy's Bench did not start. Run: sudo $SYSTEMCTL start murphys-bench"
+    fail "The service did not start with the restored data."
+fi
 code=000
 for _ in $(seq 1 "${RESTORE_TRIES:-30}"); do
     code="$(sign_in_page)"
@@ -284,13 +274,17 @@ for _ in $(seq 1 "${RESTORE_TRIES:-30}"); do
     sleep 1
 done
 if [ "$code" != 200 ]; then
-    if [ "$WAS_UP" = 1 ]; then fail "The sign-in page did not load with the restored data (HTTP $code)."; fi
-    ACCEPTED=1
+    if [ "$FROM_UPDATE" = 1 ]; then
+        fail "The data from before the update is back in place, but the sign-in page does not load (HTTP $code)."
+    elif [ "$WAS_UP" = 1 ]; then
+        fail "The sign-in page did not load with the restored data (HTTP $code)."
+    fi
+    accept
     echo "RESTORE KEPT: $SAFE"
-    if [ "$FROM_UPDATE" = 0 ]; then also=" It did not load before the restore either, so something else is wrong."; else also=""; fi
-    fail "The backup is in place, but the sign-in page does not load (HTTP $code).$also What was live before is in $SAFE."
+    fail "The backup is in place, but the sign-in page does not load (HTTP $code). It did not load before the restore either, so something else is wrong. What was live before is in $SAFE."
 fi
-ACCEPTED=1
+accept
+set +e
 log "the sign-in page loads"
 if [ -f "$SAFE/.env.copy" ]; then mv "$SAFE/.env.copy" "$SAFE/.env" || true; fi
 
@@ -300,3 +294,4 @@ echo "  Restored from: $ARCHIVE"
 echo "  What was live: $SAFE  (delete it once you've confirmed everything is good)"
 echo "RESTORE KEPT: $SAFE"
 while read -r note; do echo "RESTORE NOTE: $note"; done < "$WORK/notes"
+exit 0

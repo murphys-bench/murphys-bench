@@ -23834,7 +23834,8 @@ def _prepare(work, db, bundled='', accept=False, with_env=False, env=None):
     import subprocess
     import sys
     shutil.rmtree(work, ignore_errors=True)
-    (work / 'new').mkdir(parents=True)
+    for name in ('protected', 'media'):
+        (work / 'new' / name).mkdir(parents=True)
     shutil.copy(db, work / 'new' / 'db.sqlite3')
     (work / 'new' / '.env').write_text(bundled)
     run = subprocess.run([sys.executable, _repo_root() / 'scripts' / 'restore_prepare.py', work,
@@ -23862,7 +23863,7 @@ def test_a_backup_from_before_an_update_is_brought_up_to_date(tmp_path):
     assert 'BACKUP_OFFSITE_ENABLED="1"' in (new / 'backup-config.env').read_text()
     assert 'mbbackup:acme-backups' in (new / 'backup-config.env').read_text()
     assert (new / '.rclone.conf').exists() and not (new / '.env').exists()
-    assert sorted(p.name for p in new.iterdir()) == ['.rclone.conf', 'backup-config.env', 'db.sqlite3']
+    assert sorted(p.name for p in new.iterdir()) == ['.rclone.conf', 'backup-config.env', 'db.sqlite3', 'media', 'protected']
 
     up_to_date = new / 'db.sqlite3'
     shifted = tmp_path / 'newer.sqlite3'
@@ -23984,7 +23985,7 @@ class _PretendServer:
                'ALLOWED_HOSTS=localhost\nTIMEZONE=America/Los_Angeles\n')
         (app / '.env').write_text(env + '# from the backup\n')
         self.stubs.mkdir()
-        (self.stubs / 'sudo').write_text('#!/bin/bash\necho "$2" >> "$MB_TEST/service"\n')
+        (self.stubs / 'sudo').write_text('#!/bin/bash\necho "${@: -2:1}" >> "$MB_TEST/service"\n')
         (self.stubs / 'systemctl').write_text('#!/bin/bash\nexit 0\n')
         # The sign-in page: there while the service runs, unless a test says what else to answer.
         (self.stubs / 'curl').write_text(
@@ -24044,8 +24045,23 @@ class _PretendServer:
                                 stderr=subprocess.STDOUT, text=True)
 
     def restore(self, *options, **extra):
+        import subprocess
         run = self.start(*options, **extra)
-        return run, run.communicate(timeout=180)[0]
+        try:
+            return run, run.communicate(timeout=180)[0]
+        except subprocess.TimeoutExpired:
+            run.kill()
+            raise AssertionError(f'the restore did not end: {run.communicate()[0]}') from None
+
+    def python(self, *args):
+        import subprocess
+        return subprocess.run([_repo_root() / 'venv' / 'bin' / 'python', *args], cwd=self.app, env=self.env(),
+                              capture_output=True, text=True, timeout=180)
+
+    def recover(self):
+        """What the next part of MB to start does."""
+        run = self.python('-c', 'from core.restore_swap import before_anything_opens_the_database as b; b(".")')
+        assert run.returncode == 0, run.stdout + run.stderr
 
     def service(self):
         return (self.folder / 'service').read_text().split()
@@ -24112,11 +24128,13 @@ def test_a_restore_puts_everything_in_place_and_keeps_what_was_live(server):
     assert '# live' in (server.safe()[-1] / '.env').read_text()
 
 
-@pytest.mark.parametrize('how', ['refuses', 'does it and reports failure', 'is the last thing before a kill'])
+@pytest.mark.parametrize('how', ['refuses', 'does it and reports failure', 'is the last thing before a stop',
+                                 'is the last thing before the power goes'])
 def test_a_restore_that_fails_at_any_step_leaves_mb_as_it_was(server_template, tmp_path, how):
     """Every command the restore runs, one at a time, in a fresh copy each: it fails without
     doing anything, or does it and says it failed, or the whole script is told to stop right
-    after. Each time MB is running with either the old data, all of it, or the new."""
+    after, or is gone right after with no chance to clean up, and the next part of MB to start
+    finds what it left. Each time MB is running with either the old data, all of it, or the new."""
     import shlex
     from concurrent.futures import ThreadPoolExecutor
     base = server_template.copy(tmp_path / 'base')
@@ -24125,7 +24143,8 @@ def test_a_restore_that_fails_at_any_step_leaves_mb_as_it_was(server_template, t
     (base.app / 'venv' / 'bin').mkdir(parents=True)
     python = base.app / 'venv' / 'bin' / 'python'
     python.write_text(
-        f'#!/bin/bash\nif [ -d "$MB_TEST/ready" ]; then rm -rf "$2/new"; cp -pR "$MB_TEST/ready/." "$2/"; exit; fi\n'
+        f'#!/bin/bash\ncase "$1" in *restore_prepare.py) ;; *) exec {shlex.quote(str(_repo_root() / "venv" / "bin" / "python"))} "$@" ;; esac\n'
+        'if [ -d "$MB_TEST/ready" ]; then rm -rf "$2/new"; cp -pR "$MB_TEST/ready/." "$2/"; exit; fi\n'
         f'{shlex.quote(str(_repo_root() / "venv" / "bin" / "python"))} "$@" || exit\n'
         'mkdir "$MB_TEST/ready.part"; cp -pR "$2/." "$MB_TEST/ready.part/"; mv "$MB_TEST/ready.part" "$MB_TEST/ready"\n')
     python.chmod(0o755)
@@ -24151,12 +24170,15 @@ def test_a_restore_that_fails_at_any_step_leaves_mb_as_it_was(server_template, t
         elif str(real).startswith(str(server_template.folder)):
             real = f'$MB_TEST/{sh.os.path.relpath(real, server_template.folder)}'
         wrapper.write_text(
-            '#!/bin/bash\nPATH="${PATH#"$MB_TEST/counted:"}"\necho "' + name + ' $*" >> "$MB_TEST/steps"\n'
-            'n=$(wc -l < "$MB_TEST/steps")\n'
+            '#!/bin/bash\nPATH="${PATH#"$MB_TEST/counted:"}"\n'
+            # Two commands of one pipeline run at once. One number each.
+            'until mkdir "$MB_TEST/turn" 2>/dev/null; do :; done\n'
+            'echo "' + name + ' $*" >> "$MB_TEST/steps"; n=$(wc -l < "$MB_TEST/steps"); rmdir "$MB_TEST/turn"\n'
             f'real="{real}"\n'
             'if [ "$n" -eq "$FAIL_AT" ]; then\n  case "$HOW" in\n'
             '    refuses) exit 1 ;;\n    does*) "$real" "$@"; exit 1 ;;\n'
-            '    *) "$real" "$@"; rc=$?; kill -TERM "$(cat "$MB_TEST/pid")"; exit $rc ;;\n  esac\nfi\n'
+            '    *stop) "$real" "$@"; rc=$?; kill -TERM "$(cat "$MB_TEST/pid")"; exit $rc ;;\n'
+            '    *) "$real" "$@"; rc=$?; kill -KILL "$(cat "$MB_TEST/pid")"; exit $rc ;;\n  esac\nfi\n'
             'exec "$real" "$@"\n')
         wrapper.chmod(0o755)
 
@@ -24170,11 +24192,19 @@ def test_a_restore_that_fails_at_any_step_leaves_mb_as_it_was(server_template, t
         p = subprocess.run(['bash', '-c', 'echo $$ > "$MB_TEST/pid"; exec bash "$@"', 'x',
                             str(one.app / 'scripts' / 'restore.sh'), str(one.archive), '--with-env'],
                            cwd=one.app, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        cut_off = p.returncode == -9
+        if cut_off:
+            one.recover()
         steps = (one.folder / 'steps').read_text().split('\n')
         step = steps[n - 1][:160] if len(steps) > n else None
         state, env_text = one.looks(), (one.app / '.env').read_text() if (one.app / '.env').exists() else ''
         wrong = []
-        if p.returncode == 0:
+        if cut_off:
+            if (state, '# live' in env_text) not in (('live', True), ('restored', False)):
+                wrong.append(f'after the power went: {state}')
+            if (one.app / 'logs' / 'restore-swap.json').exists():
+                wrong.append('the next part of MB left it unfinished')
+        elif p.returncode == 0:
             if state != 'restored' or '# from the backup' not in env_text:
                 wrong.append(f'said it worked: {state}')
         else:
@@ -24186,7 +24216,7 @@ def test_a_restore_that_fails_at_any_step_leaves_mb_as_it_was(server_template, t
                 wrong.append('left an empty safety folder')
         if one.service()[-1] != 'start':
             wrong.append(f'MB is not running: {one.service()}')
-        if one.leftovers() and 'rm' not in str(step):
+        if one.leftovers() and 'rm' not in str(step) and not cut_off:
             wrong.append(f'left behind {one.leftovers()}')
         shutil.rmtree(one.folder)
         return n, step, wrong, p.stdout
@@ -24224,7 +24254,7 @@ def test_a_restore_goes_back_when_the_sign_in_page_stops_loading(server):
     # While it was up, the app wrote to the restored database: files with the same names as the
     # old one's, which SQLite would replay over it.
     (server.stubs / 'sudo').write_text(
-        '#!/bin/bash\necho "$2" >> "$MB_TEST/service"\nif [ "$(grep -c start "$MB_TEST/service")" = 2 ]; then\n'
+        '#!/bin/bash\necho "${@: -2:1}" >> "$MB_TEST/service"\nif [ "$(grep -c start "$MB_TEST/service")" = 2 ]; then\n'
         f'  echo "from the restored one" | tee "{server.app}/db.sqlite3-wal" "{server.app}/db.sqlite3-shm" >/dev/null\nfi\n')
     run, out = server.restore()
     assert run.returncode != 0 and 'did not load with the restored data (HTTP 500). Your data was put back' in out
@@ -24310,17 +24340,27 @@ def test_one_restore_or_update_at_a_time(server):
     # With the lock to itself, that folder can only be from a run that was killed outright.
     assert server.restore()[0].returncode == 0 and server.leftovers() == []
     # An update that is undoing itself holds the lock, and hands it over.
-    run = subprocess.run(['bash', '-c', 'exec 7<logs/operation.lock; flock -n 7; MB_OPERATION_FD=7 bash "$@"', 'x',
-                          str(server.app / 'scripts' / 'restore.sh'), str(server.archive)],
-                         cwd=server.app, env=server.env(), capture_output=True, text=True, timeout=120)
+    def handed(which):
+        return subprocess.run(['bash', '-c', f'set -e; exec 7<{which}; flock -n 7; MB_OPERATION_FD=7 MB_OPERATION_BY=update bash "$@"',
+                               'x', str(server.app / 'scripts' / 'restore.sh'), str(server.archive)],
+                              cwd=server.app, env=server.env(), capture_output=True, text=True, timeout=120)
+    run = handed('logs/operation.lock')
     assert run.returncode == 0 and server.looks() == 'restored', run.stdout + run.stderr
+    assert 'under the lock of the update' in run.stdout
+    # Some other file is not this install's lock, whoever says it is (review round 4).
+    (logs / 'other.lock').write_text('')
+    assert 'under the lock of' not in handed('logs/other.lock').stdout
+    with open(logs / 'operation.lock') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run = handed('logs/other.lock')
+        assert run.returncode != 0 and 'another restore is running' in run.stderr
 
 
 def test_an_update_holds_the_lock_through_its_rollback():
     src = (_repo_root() / 'scripts' / 'update.sh').read_text()
     assert src.index('flock -n 7') < src.index('snapshotting before update')
     assert 'exec 7<&-' not in src and 'flock -u 7' not in src
-    assert 'MB_OPERATION_FD=7 RESTORE_YES=1 "$APP/scripts/restore.sh" "$BACKUP_TARBALL" --keep-env --accept-unreadable' in src
+    assert 'MB_OPERATION_FD=7 MB_OPERATION_BY=update RESTORE_YES=1 "$APP/scripts/restore.sh" "$BACKUP_TARBALL" --keep-env --accept-unreadable' in src
 
 
 def test_a_restore_stops_when_another_program_has_the_database_open(server):
@@ -24362,6 +24402,7 @@ def test_the_restore_panel_says_what_happened(server):
         'restore_status': {**status, 'note': '3 saved passwords cannot be read. Enter those again.'}})
 
 
+@pytest.mark.django_db
 def test_an_update_that_never_started_is_not_called_rolled_back():
     from django.template.loader import render_to_string
     for log, says in (('UPDATE FAILED: a restore is running. NOTHING HAS BEEN CHANGED.', 'Nothing was changed'),
@@ -24425,3 +24466,353 @@ def test_pruning_goes_by_when_a_backup_was_taken(tmp_path, mode, value, goes):
     assert sorted(p.name for p in share.iterdir()) == sorted(n for i, n in enumerate(names) if i not in goes)
     assert [c.split('/')[-1] for c in (tmp_path / 'calls').read_text().split('\n') if c.startswith('deletefile')] == [
         names[i] for i in goes]
+
+
+def test_an_update_that_undoes_itself_stays_on_the_data_from_before_it(server):
+    """Review round 4: when MB did not start twice in a row, the failed update's data came back."""
+    import subprocess
+    (server.stubs / 'sudo').write_text(
+        '#!/bin/bash\nif [ "${@: -2:1}" = start ]; then echo refused >> "$MB_TEST/service"; exit 1; fi\n'
+        'echo "${@: -2:1}" >> "$MB_TEST/service"\n')
+    (server.app / 'logs' / 'operation.lock').write_text('')
+    run = subprocess.run(['bash', '-c', 'set -e; exec 7<logs/operation.lock; flock -n 7; MB_OPERATION_FD=7 MB_OPERATION_BY=update bash "$@"',
+                          'x', str(server.app / 'scripts' / 'restore.sh'), str(server.archive)],
+                         cwd=server.app, env=server.env(), capture_output=True, text=True, timeout=120)
+    assert 'under the lock of the update' in run.stdout
+    assert run.returncode != 0 and server.looks() == 'restored', run.stdout
+    assert "is back in place, but Murphy's Bench did not start. Run: sudo" in run.stderr
+    assert not (server.app / 'logs' / 'restore-swap.json').exists()
+
+
+def test_nothing_is_put_back_under_a_running_mb(server):
+    """CodeRabbit: if it can't be stopped, it may have the restored database open."""
+    (server.folder / 'answer').write_text('if grep -qx stop "$MB_TEST/service"; then printf 500; else printf 200; fi\n')
+    (server.stubs / 'sudo').write_text(
+        '#!/bin/bash\nif [ "${@: -2:1}" = stop ] && grep -qx stop "$MB_TEST/service"; then exit 1; fi\n'
+        'echo "${@: -2:1}" >> "$MB_TEST/service"\n')
+    run, out = server.restore()
+    assert run.returncode != 0 and 'could not be stopped to put your data back, so the restored data is live' in out
+    assert server.looks() == 'restored' and server.looks(server.safe()[0]) == 'live'
+    assert f'RESTORE KEPT: {server.safe()[0]}' in out
+
+
+def test_a_backup_that_does_not_hold_everything_is_refused(server):
+    """Review round 4: a missing folder restored "successfully", and a link was all there was of one."""
+    import shutil
+    import subprocess
+    import tarfile
+    whole = server.folder / 'whole'
+    with tarfile.open(server.archive) as tar:
+        tar.extractall(whole, filter='fully_trusted')
+    db = 'db-20261203-020000.sqlite3'
+
+    def attempt(change, says):
+        parts = server.folder / 'parts'
+        shutil.rmtree(parts, ignore_errors=True)
+        shutil.copytree(whole, parts, symlinks=True)
+        change(parts)
+        with tarfile.open(server.archive, 'w:gz') as tar:
+            for part in parts.iterdir():
+                tar.add(part, part.name)
+        run, out = server.restore()
+        assert run.returncode != 0 and says in out and 'Nothing was changed.' in out, out
+        assert server.looks() == 'live' and server.service() == ['start']
+
+    def link(path, target):
+        (shutil.rmtree if path.is_dir() else type(path).unlink)(path)
+        path.symlink_to(target)
+    attempt(lambda p: shutil.rmtree(p / 'media'), 'does not hold the media folder (media/).')
+    attempt(lambda p: shutil.rmtree(p / 'protected'), 'does not hold the attachments folder')
+    attempt(lambda p: link(p / 'protected', server.app / 'protected'), 'only a link to it')
+    attempt(lambda p: link(p / 'media' / 'logo.png', server.app / 'media' / 'logo.png'), 'only links to some files in media/')
+    attempt(lambda p: link(p / db, server.app / 'db.sqlite3'), 'does not hold the database, only a link')
+    # And such a backup is not made in the first place.
+    live = server.app / 'protected'
+    for make, says in ((lambda: link(live / 'since.jpg', server.folder / 'x.jpg'), 'since.jpg is a link'),
+                       (lambda: link(live, server.folder / 'elsewhere'), 'protected/ is a link to')):
+        make()
+        made = subprocess.run(['bash', str(server.app / 'scripts' / 'mb_backup.sh'), '--staging-only',
+                               str(server.folder / 'out.tar.gz')], cwd=server.app, env=server.env(),
+                              capture_output=True, text=True)
+        assert made.returncode != 0 and says in made.stdout, made.stdout
+        assert not (server.folder / 'out.tar.gz').exists()
+
+
+def test_old_backups_are_cleared_out_only_where_the_new_one_went(server):
+    """Review round 4: the destination was changed while a backup was uploading. It went to A, and
+    every backup at B was deleted."""
+    import subprocess
+    app, old = server.app, ['mb-backup-20261201-020000-0800.tar.gz', 'mb-backup-20261202-020000-0800.tar.gz']
+    for place in 'AB':
+        (server.folder / place).mkdir()
+        for name in old:
+            (server.folder / place / name).write_text('x')
+    (app / 'bin').mkdir()
+    (app / '.rclone.conf').write_text('A')
+    (app / 'backup-config.env').write_text('BACKUP_OFFSITE_ENABLED="1"\nBACKUP_RCLONE_REMOTE="remote:x"\n'
+                                           'BACKUP_OFFSITE_RETENTION_MODE="count"\nBACKUP_OFFSITE_RETENTION_VALUE="1"\n')
+    rclone = app / 'bin' / 'rclone'
+    script = ('#!/bin/bash\nplace="$MB_TEST/$(cat "$2")"; shift 2\ncase "$1" in\n'
+              ' copy) {copy} echo B > "$MB_TEST/app/.rclone.conf" ;;\n lsf) ls "$place" ;;\n'
+              ' deletefile) rm "$place/$(basename "$2")" ;;\nesac\n')
+
+    def backup(copy):
+        rclone.write_text(script.format(copy=copy))
+        rclone.chmod(0o755)
+        (app / '.rclone.conf').write_text('A')
+        return subprocess.run(['bash', str(app / 'scripts' / 'mb_backup.sh')], cwd=app, env=server.env(),
+                              capture_output=True, text=True, timeout=120)
+    # It said it was sent, and it is not there: nothing older goes.
+    run = backup('')
+    assert run.returncode != 0 and 'nothing old was cleared out' in run.stdout, run.stdout
+    assert sorted(p.name for p in (server.folder / 'A').iterdir()) == old
+    run = backup('cp "$2" "$place";')
+    assert run.returncode == 0, run.stdout + run.stderr
+    kept, = (server.folder / 'A').iterdir()
+    assert kept.name not in old
+    assert sorted(p.name for p in (server.folder / 'B').iterdir()) == old, 'the new place has nothing to do with it'
+
+
+def test_one_of_two_restore_requests_wins(tmp_path):
+    """Review round 4: one caller was told yes, and the other one's backup was what got restored."""
+    import threading
+    from unittest.mock import patch
+    from core import restore_ops
+    (tmp_path / 'logs').mkdir()
+    names = ['mb-backup-20261201-020000.tar.gz', 'mb-backup-20261202-020000.tar.gz']
+    with patch.object(restore_ops.backup_ops, '_logs_dir', lambda: tmp_path / 'logs'):
+        for _ in range(60):
+            for left in (tmp_path / 'logs').iterdir():
+                left.unlink()
+            together, told = threading.Barrier(2), {}
+
+            def ask(name):
+                together.wait()
+                try:
+                    restore_ops.request_restore('local', name)
+                    told[name] = 'yes'
+                except ValueError as exc:
+                    told[name] = str(exc)
+            threads = [threading.Thread(target=ask, args=(n,)) for n in names]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+            winner = json.loads((tmp_path / 'logs' / 'restore-trigger').read_text())['archive']
+            assert told[winner] == 'yes'
+            assert 'already running' in told[names[1 - names.index(winner)]]
+            assert json.loads((tmp_path / 'logs' / 'restore-status.json').read_text())['archive'] == winner
+            assert not list((tmp_path / 'logs').glob('restore-trigger.*'))
+
+
+def test_a_restore_killed_while_getting_ready_does_not_hold_the_button_shut(tmp_path):
+    from unittest.mock import patch
+    from core import restore_ops
+    with patch.object(restore_ops.backup_ops, '_logs_dir', lambda: tmp_path):
+        (tmp_path / 'restore-status.json').write_text(json.dumps({'state': 'running', 'message': 'downloading'}))
+        assert not restore_ops.is_running()
+        status = restore_ops.read_status()
+        assert status['state'] == 'failed' and 'Nothing was changed' in status['message']
+        restore_ops.request_restore('local', 'mb-backup-20261201-020000.tar.gz')
+        assert restore_ops.is_running()
+
+
+class _PowerCut(BaseException):
+    """Nothing catches this, and nothing cleans up after it."""
+
+
+def _swap_folder(root, env=True):
+    """The names a swap moves, as small files: live ones saying `live`, prepared ones `new`."""
+    import shutil
+    shutil.rmtree(root, ignore_errors=True)
+    for folder in ('logs', 'backups/safe', 'work/new'):
+        (root / folder).mkdir(parents=True)
+    for where, word in ((root, 'live'), (root / 'work' / 'new', 'new')):
+        for name in ('db.sqlite3', 'backup-config.env') + (('.env',) if env or word == 'live' else ()):
+            (where / name).write_text(word)
+        for name in ('protected', 'media'):
+            (where / name).mkdir()
+            (where / name / 'f').write_text(word)
+    for name in ('db.sqlite3-wal', 'db.sqlite3-shm', '.rclone.conf'):
+        (root / name).write_text('live')             # the restored settings have no .rclone.conf
+
+
+def _swap_state(root):
+    def word(name):
+        path = root / name / 'f' if name in ('protected', 'media') else root / name
+        return path.read_text() if path.exists() else '-'
+    return ' '.join(word(n) for n in ('db.sqlite3', 'db.sqlite3-wal', 'db.sqlite3-shm', 'protected', 'media', '.env',
+                                      'backup-config.env', '.rclone.conf'))
+
+
+@pytest.mark.parametrize('kind', ['restore', 'update'])
+def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatch, kind):
+    """Review round 4: killed right after the restored database went in, MB was left with it beside
+    the live photos. Here the power goes after every single change the swap makes on disk, and
+    again after every change made while putting that right."""
+    from core import restore_swap
+    live, new = 'live live live live live live live live', 'new - - new new new new -'
+    root, cut = tmp_path / 'app', {'after': None, 'seen': 0}
+
+    def counted(real):
+        def act(*args, **kwargs):
+            result = real(*args, **kwargs)
+            cut['seen'] += 1
+            if cut['seen'] == cut['after']:
+                raise _PowerCut
+            return result
+        return act
+    for name in ('rename', 'replace', 'unlink', 'rmdir'):
+        monkeypatch.setattr(restore_swap.os, name, counted(getattr(restore_swap.os, name)))
+    started = []
+    monkeypatch.setattr(restore_swap, '_start_mb', lambda: started.append(_swap_state(root)) or True)
+
+    def until(after, action):
+        cut.update(after=after, seen=0)
+        try:
+            action()
+            return True
+        except _PowerCut:
+            return False
+        finally:
+            cut['after'] = None
+
+    def go():
+        restore_swap.begin(root, kind, root / 'work', root / 'backups' / 'safe')
+        restore_swap.swap(root)
+    tried, first = 0, 0
+    while True:
+        first += 1
+        _swap_folder(root)
+        if until(first, go):
+            break
+        second = 0
+        while True:
+            second += 1
+            _swap_folder(root)
+            assert not until(first, go)
+            journal = restore_swap.read(root)
+            if journal is None:                      # before it was written, and so before anything
+                assert _swap_state(root) == live
+                break
+            finished = until(second, lambda: restore_swap.before_anything_opens_the_database(root))
+            if not finished:
+                # Until it is put right, the file that says so is still there.
+                assert _swap_state(root) in (live, new) or restore_swap.read(root)['phase'] == 'swapping'
+                restore_swap.before_anything_opens_the_database(root)
+            tried += 1
+            state = _swap_state(root)
+            assert state in (live, new), (first, second, state)
+            if journal['phase'] == 'swapping':
+                assert state == (new if kind == 'update' else live), (first, second)
+            assert started[-1] == state, 'MB was started on something else'
+            assert restore_swap.read(root) is None and not (root / 'work').exists()
+            status = json.loads((root / 'logs' / 'restore-status.json').read_text())
+            assert status['kept'] == (str(root / 'backups' / 'safe') if state == new else '')
+            if finished:
+                break
+    assert _swap_state(root) == new and tried > 100
+
+
+def test_going_back_survives_a_power_cut_too(tmp_path, monkeypatch):
+    from core import restore_swap
+    root = tmp_path / 'app'
+    live = 'live live live live live live live live'
+    monkeypatch.setattr(restore_swap, '_start_mb', lambda: True)
+    real = {name: getattr(restore_swap.os, name) for name in ('rename', 'replace', 'unlink', 'rmdir')}
+    after = 0
+    while True:
+        after += 1
+        for name, function in real.items():
+            monkeypatch.setattr(restore_swap.os, name, function)
+        _swap_folder(root)
+        restore_swap.begin(root, 'restore', root / 'work', root / 'backups' / 'safe')
+        restore_swap.swap(root)
+        for name in ('db.sqlite3-wal', 'db.sqlite3-shm'):
+            (root / name).write_text('written by the restored one')
+        seen = []
+
+        def counted(function):
+            def act(*args, **kwargs):
+                result = function(*args, **kwargs)
+                seen.append(1)
+                if len(seen) == after:
+                    raise _PowerCut
+                return result
+            return act
+        for name, function in real.items():
+            monkeypatch.setattr(restore_swap.os, name, counted(function))
+        try:
+            restore_swap.undo(root)
+            break
+        except _PowerCut:
+            for name, function in real.items():
+                monkeypatch.setattr(restore_swap.os, name, function)
+            if restore_swap.read(root)['phase'] == 'swapped':
+                continue                             # before it began: the restored data stands, whole
+            restore_swap.before_anything_opens_the_database(root)
+            assert _swap_state(root) == live, after
+    assert _swap_state(root) == live and after > 10
+
+
+def test_mb_puts_an_unfinished_restore_right_before_it_opens_the_database(server):
+    """Through the door every process uses, with a real command."""
+    import fcntl
+    from core import restore_swap
+    # Stopped halfway: the restored database is in, the photos are not.
+    work, safe = server.app / '.restore-x', server.app / 'backups' / 'pre-restore-x'
+    (work / 'new').mkdir(parents=True)
+    safe.mkdir()
+    prepared = server.folder / 'p'
+    import tarfile
+    with tarfile.open(server.archive) as tar:
+        tar.extractall(prepared, filter='fully_trusted')
+    (prepared / 'db-20261203-020000.sqlite3').rename(work / 'new' / 'db.sqlite3')
+    for name in ('protected', 'media'):
+        (prepared / name).rename(work / 'new' / name)
+    restore_swap.begin(server.app, 'restore', work, safe)
+    real, done = restore_swap.os.rename, []
+
+    def rename(a, b):
+        real(a, b)
+        done.append(b)
+        if str(b) == str(server.app / 'db.sqlite3'):
+            raise _PowerCut
+    restore_swap.os.rename = rename
+    try:
+        with pytest.raises(_PowerCut):
+            restore_swap.swap(server.app)
+    finally:
+        restore_swap.os.rename = real
+    assert server.looks() not in ('live', 'restored')
+
+    # A restore is at it this very moment: wait, don't touch.
+    with open(server.app / 'logs' / 'operation.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(restore_swap.SwapError, match='too long'):
+            restore_swap.recover_if_needed(server.app, patience=0.3)
+    run = server.python('manage.py', 'check_sla_overdue')
+    assert run.returncode == 0 and '[SLA]' in run.stdout, run.stdout + run.stderr
+    assert server.looks() == 'live' and server.service()[-1] == 'start' and server.leftovers() == []
+    status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
+    assert status['state'] == 'failed' and 'cut off in the middle' in status['message'] and 'put back' in status['message']
+
+    # One that can't be put right: MB says so, and where everything is, and does not start.
+    restore_swap._write(server.app, {'phase': 'swapping', 'kind': 'restore', 'work': str(work), 'safe': str(safe),
+                                     'names': [{'name': 'protected', 'old': True, 'new': True}]})
+    (server.app / 'protected').rename(server.folder / 'gone')
+    run = server.python('manage.py', 'check_sla_overdue')
+    assert run.returncode != 0 and "Murphy's Bench is not starting" in run.stderr and str(safe) in run.stderr
+
+
+def test_a_command_that_was_waiting_finds_the_unfinished_restore(server, monkeypatch, settings):
+    """It came through the door before the swap began, and was let go when the restore was killed."""
+    from io import StringIO
+    from django.core.management import CommandError, call_command
+    from core import restore_swap
+    asked = []
+    monkeypatch.setattr(restore_swap, 'read', lambda app: {'phase': 'swapping'})
+    monkeypatch.setattr(restore_swap, 'recover_if_needed', lambda app: asked.append(app) or (_ for _ in ()).throw(
+        restore_swap.SwapError('test')))
+    with pytest.raises(CommandError, match='cut off in the middle'):
+        call_command('check_sla_overdue', stdout=StringIO())
+    assert asked == [settings.BASE_DIR]
+

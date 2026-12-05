@@ -22,6 +22,7 @@ box, ever.
 Secret-bearing files (``.rclone.conf`` holds the S3 secret + the onsite password)
 are written 0600.
 """
+import fcntl
 import json
 import logging
 import os
@@ -280,7 +281,14 @@ def render_config(site) -> None:
     # The manifest itself carries no secrets, but keep it owner-only for
     # consistency. Both replacements are staged before either is published;
     # see _publish_600 for the one case that can leave them mixed.
-    _publish_600({rclone_conf_path(): rclone_conf, manifest_path(): manifest})
+    # Two files, so a backup starting now could read one from before and one from after, and send
+    # to one place what it clears out at another. It copies both under this lock.
+    fd = os.open(_logs_dir() / 'backup-config.lock', os.O_RDONLY | os.O_CREAT, 0o664)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _publish_600({rclone_conf_path(): rclone_conf, manifest_path(): manifest})
+    finally:
+        os.close(fd)
 
 
 def read_status() -> dict:

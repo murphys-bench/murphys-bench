@@ -31,6 +31,11 @@ the Unreleased entries move under that version and prod gets a single update.
 - Restoring a backup from before an update brings its database up to the installed version first. It used to leave every page on an error.
 - Restore stops if any saved password in the backup would be unreadable with this server's encryption key. Its old check passed with any key.
 - A restore that fails at any point puts your data back and starts MB again. It counts as done only when the sign-in page loads.
+- A restore cut off in the middle, by a power cut or by being killed, is put right by itself the next time any part of MB starts.
+- A backup is refused when the attachments or media folder, or a file in it, is a link, because it would not hold what is there. A restore is refused when the backup lacks one.
+- An update that undoes itself stays on the data from before it, even if MB does not start.
+- When two restores are asked for at the same moment, one wins and the other is told so.
+- A backup clears out old copies only where it sent the new one, and only once the new one is there. Changing the destination during an upload could delete every backup at the new place.
 - A restore also restores the backup schedule. It kept using the old destinations, and a new server made no scheduled backups.
 - What a restore replaces is moved aside whole, so work still in SQLite's side files is kept, and background jobs wait while it runs.
 - Backup names carry the server's offset from UTC, so two can't share a name when the clocks go back, and their times stay right if the server's clock is changed.
