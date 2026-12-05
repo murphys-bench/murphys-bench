@@ -232,16 +232,20 @@ def _drop_safe(safe):
         pass
 
 
-def accept(app):
+def accept(app, failed=''):
     """The restored data stays. Written down first: from here on people work on it, and nothing may
     ever take it back. run_restore.sh says more when it gets to; this is what is known if it never
-    does."""
+    does. `failed`: what is wrong with it although it stays, kept in the record with the decision, so
+    that whoever finishes this says the same."""
     plan = read(app)
     try:
         plan['phase'] = 'accepted'
+        if failed:
+            plan['failed'] = failed
         _write(app, plan)
         if plan['kind'] == 'restore':
-            _tell(app, 'succeeded', 'restored', plan['safe'])
+            _tell(app, 'failed' if failed else 'succeeded',
+                  f'The restored data is in place, but {failed}.' if failed else 'restored', plan['safe'])
     except OSError:
         pass                                     # a full disk: removing the record still works
     end(app)
@@ -319,11 +323,16 @@ def recover(app, jobs=None):
     app, plan = Path(app), read(app)
     if plan is None:
         return None
-    started, failed, own_jobs = False, '', False
-    if plan['phase'] == 'swapping' and plan['kind'] == 'update':
+    started, failed, own_jobs = False, plan.get('failed', ''), False
+    if plan['phase'] in ('stopped', 'swapping') and plan['kind'] == 'update':
         # An update was undoing itself. What is live is what failed, so go on to the data from
-        # before it, which goes with the code that is already back.
-        _go_forward(app, plan)
+        # before it, which goes with the code that is already back: from the start if it was cut
+        # off before the first rename (outside review of #128 found MB started on the failed data).
+        if plan['phase'] == 'stopped':
+            Path(plan['safe']).mkdir(parents=True, exist_ok=True)
+            swap(app)
+        else:
+            _go_forward(app, plan)
     elif plan['phase'] == 'swapping':
         undo(app)
     elif plan['phase'] == 'swapped' and plan['kind'] == 'restore' and plan.get('was_up'):
@@ -376,6 +385,7 @@ def recover(app, jobs=None):
     else:
         outcome = PUT_BACK if plan.get('undone') else 'Nothing was changed.'
         _drop_safe(Path(plan['safe']))
+    checked = failed                             # what is wrong with the data itself, if it stays
     if not started:
         outcome += " Murphy's Bench could not be started: run sudo systemctl start murphys-bench"
         failed = failed or 'not started'
@@ -383,7 +393,8 @@ def recover(app, jobs=None):
     with open(app / 'logs' / 'restore.log', 'a') as f:
         f.write(f'{time.strftime("%F %T %z")} restore: {message}\n')
     if kept:
-        plan.update(phase='accepted')
+        # With what went wrong: cut off again before the panel is told, the next one says it too.
+        plan.update(phase='accepted', failed=checked)
         _write(app, plan)
     _tell(app, 'succeeded' if kept and not failed else 'failed', message, plan['safe'] if kept else '')
     shutil.rmtree(plan['work'], ignore_errors=True)
@@ -513,8 +524,10 @@ def main(args):
             message = recover_if_needed(app, locked='--locked' in args)
             if message:
                 print(message)
+        elif args[0] == 'accept':
+            accept(app, ' '.join(args[1:]))
         else:
-            {'swap': swap, 'undo': undo, 'accept': accept, 'end': end}[args[0]](app)
+            {'swap': swap, 'undo': undo, 'end': end}[args[0]](app)
     except (SwapError, OSError) as exc:
         print(f'restore: {exc}', file=sys.stderr)
         return 1

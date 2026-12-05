@@ -55,7 +55,7 @@ exec 7<logs/operation.lock
 flock -n 7 || finish failed "An update, an install or another restore is running. Try again when it has finished. Nothing was changed."
 # Taken, so that a server that goes down during this does not start it over by itself when it is back.
 REQUEST="$(mktemp)"
-trap 'rm -f "$REQUEST" "${OUT:-}"' EXIT
+trap 'rm -f "$REQUEST" "${OUT:-}" "${DOWNLOAD:-}"' EXIT
 mv "$TRIGGER" "$REQUEST"
 
 SOURCE="$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1])).get('source',''))" "$REQUEST" 2>/dev/null || true)"
@@ -96,9 +96,17 @@ print(backup_ops.onsite_remote_target(site) if which == 'onsite'
 
     write_status running "downloading $NAME from $SOURCE"
     mkdir -p "$APP/backups"
-    if ! "$RCLONE" --config "$RCLONE_CONF" copyto "$REMOTE/$NAME" "$ARCHIVE" 2>>"$APP/logs/restore.log"; then
-        rm -f "$ARCHIVE"
+    # Into a file of its own: a backup by the same name may be here already, and a download that
+    # fails partway must not take it with it.
+    DOWNLOAD="$(mktemp "$APP/backups/.download-XXXXXX")" || finish failed "could not make room to download $NAME"
+    if ! "$RCLONE" --config "$RCLONE_CONF" copyto "$REMOTE/$NAME" "$DOWNLOAD" 2>>"$APP/logs/restore.log"; then
         finish failed "could not download $NAME from $SOURCE (see logs/restore.log)"
+    fi
+    # Kept under its own name, as before, unless that name is taken; then it goes when this ends.
+    if [ ! -e "$ARCHIVE" ] && mv -n "$DOWNLOAD" "$ARCHIVE" && [ ! -e "$DOWNLOAD" ]; then
+        DOWNLOAD=""
+    else
+        ARCHIVE="$DOWNLOAD"
     fi
 fi
 

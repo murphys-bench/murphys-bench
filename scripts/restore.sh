@@ -124,7 +124,7 @@ finish() {
 accept() {
     ACCEPTED=1
     trap '' INT TERM HUP
-    swap accept || log "could not clear logs/restore-swap.json; the next start of Murphy's Bench will"
+    swap accept "$@" || log "could not clear logs/restore-swap.json; the next start of Murphy's Bench will"
 }
 phase() { sed -n 's/.*"phase": "\([a-z]*\)".*/\1/p' "$APP/logs/restore-swap.json" 2>/dev/null; }
 trap finish EXIT
@@ -283,7 +283,7 @@ if [ "$code" != 200 ]; then
     elif [ "$WAS_UP" = 1 ]; then
         fail "The sign-in page did not load with the restored data (HTTP $code)."
     fi
-    accept
+    accept "the sign-in page does not load (HTTP $code). It did not load before the restore either"
     echo "RESTORE KEPT: $SAFE"
     fail "The backup is in place, but the sign-in page does not load (HTTP $code). It did not load before the restore either, so something else is wrong. What was live before is in $SAFE."
 fi

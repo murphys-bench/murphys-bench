@@ -17,7 +17,8 @@ set -euo pipefail
 # APP is overridable (MB_BACKUP_APP) only so the test suite can point this
 # script at a scratch directory; every real deploy always runs it unset and
 # gets the real path.
-APP="${MB_BACKUP_APP:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+CODE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP="${MB_BACKUP_APP:-$CODE}"
 DB="$APP/db.sqlite3"
 STAGE="$APP/backups"
 LOG="$APP/logs/backup.log"
@@ -73,13 +74,14 @@ ARCHIVE_SIZE=""
 emit_status(){  # $1=state
     local size="$ARCHIVE_SIZE"
     [ -z "$size" ] && [ -f "$ARCHIVE" ] && size="$(du -h "$ARCHIVE" | cut -f1)"
-    STATE="$1" SIZE="$size" DEST="$DEST_DESC" LOGFILE="$LOG" STATUS_OUT="$STATUS" \
+    STATE="$1" SIZE="$size" DEST="$DEST_DESC" LOGFILE="$LOG" STATUS_OUT="$STATUS" WARNINGS="$WARNINGS" \
     "$APP/venv/bin/python" - <<'PY' 2>/dev/null || true
 import json, os
 from datetime import datetime, timezone
 state = os.environ["STATE"]
 out = {"state": state, "finished_at": datetime.now(timezone.utc).isoformat(),
-       "size": os.environ.get("SIZE",""), "destination": os.environ.get("DEST","")}
+       "size": os.environ.get("SIZE",""), "destination": os.environ.get("DEST",""),
+       "warnings": [w for w in os.environ.get("WARNINGS","").split("\n") if w]}
 try:
     with open(os.environ["LOGFILE"]) as f:
         out["log_tail"] = "".join(f.readlines()[-40:])
@@ -93,6 +95,9 @@ PY
 # With the offset from UTC, so Settings can show the line in the shop's time.
 log(){ echo "$(date "+%F %T %z") $*" | tee -a "$LOG"; }
 fail(){ log "BACKUP FAILED: $*"; emit_status failed; hc_ping /fail; exit 1; }
+# Worth knowing although the backup worked: in the log, and in the Backups panel.
+WARNINGS=""
+warn(){ log "WARNING: $*"; WARNINGS="$WARNINGS$*"$'\n'; }
 
 mkdir -p "$STAGE"
 
@@ -154,6 +159,12 @@ if [ "$STAGING_ONLY" = "0" ]; then ARCHIVE="$STAGE/mb-backup-$NOW.tar.gz"; fi
 SNAP="$RUN/db-$TS.sqlite3"
 log "=== backup start $TS ==="
 
+# 1) and 2) The database, then the files. take() does both; the check after it is why it is a
+#    function: a file deleted between the two is still listed by the copied database and is not in
+#    the archive, and restoring that brings back a record whose file is gone (outside review of
+#    #128). Then it is taken again. A file that is still missing, and is not on this server either,
+#    was lost before this backup: the backup is as whole as the server, and says so.
+take() {
 # 1) Consistent online snapshot via Python stdlib (safe while app is live)
 "$APP/venv/bin/python" - "$DB" "$SNAP" <<"PY" || fail "snapshot step errored"
 import sqlite3, sys
@@ -188,6 +199,27 @@ if [ -L "$APP/.env" ]; then fail ".env is a link, so a backup would not hold it.
 tar -czf "$RUN/archive.tar.gz" \
     -C "$APP" .env protected media \
     -C "$RUN" "db-$TS.sqlite3" || fail "tar failed"
+}
+attempt=0
+while :; do
+    attempt=$((attempt + 1))
+    rm -f "$SNAP" "$RUN/archive.tar.gz"
+    take
+    tar -tzf "$RUN/archive.tar.gz" > "$RUN/list" 2>/dev/null || fail "archive verify (tar -t) failed"
+    missing="$(cd "$CODE" && "$APP/venv/bin/python" -m core.backup_files "$SNAP" "$RUN/list" "$APP")" \
+        || fail "could not check that the backup holds every file its database lists"
+    [ -n "$missing" ] || break
+    if [ "$attempt" -lt 2 ]; then
+        log "files changed while they were being copied; taking it again"
+        continue
+    fi
+    here="$(printf '%s\n' "$missing" | sed -n 's/^here //p')"
+    [ -z "$here" ] || fail "the backup does not hold $(printf '%s' "$here" | tr '\n' ' ')although the database lists it and it is on this server"
+    while read -r name; do
+        warn "$name is listed in the database but was already missing from this server, so the backup cannot hold it either"
+    done < <(printf '%s\n' "$missing" | sed -n 's/^gone //p')
+    break
+done
 flock -u 8
 tar -tzf "$RUN/archive.tar.gz" >/dev/null 2>&1 || fail "archive verify (tar -t) failed"
 # Confirm the DB snapshot actually landed in the archive by name, rather than
@@ -256,7 +288,7 @@ ship_and_prune(){  # $1=label $2=remote $3=mode $4=value
     # too few, so it is said and does not fail the run.
     if ! names="$("$RCLONE_BIN" --config "$RCLONE_CONF" lsf --files-only --include 'mb-backup-*.tar.gz' "$remote" 2>>"$LOG")" \
         || ! old="$(printf '%s\n' "$names" | to_prune "$mode" "$value" "$(basename "$ARCHIVE")")"; then
-        log "WARNING: could not list the old $label backups, so none were cleared out"
+        warn "could not list the old $label backups, so none were cleared out"
         return 0
     fi
     # It has to be there before anything older goes.
@@ -264,7 +296,7 @@ ship_and_prune(){  # $1=label $2=remote $3=mode $4=value
     while read -r name; do
         [ -n "$name" ] || continue
         "$RCLONE_BIN" --config "$RCLONE_CONF" deletefile "$remote/$name" 2>>"$LOG" \
-            || log "WARNING: could not delete the old $label backup $name"
+            || warn "could not delete the old $label backup $name"
     done <<< "$old"
 }
 
