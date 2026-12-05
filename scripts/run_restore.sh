@@ -37,6 +37,9 @@ PYEOF
 }
 
 finish() {  # state, message, kept, note
+    # systemd stops watching for the button, until someone resets it by hand, when the job
+    # runs more than 5 times in 10 seconds. A refusal takes less than one, so stretch it.
+    if [ "$SECONDS" -lt 3 ]; then sleep $((3 - SECONDS)); fi
     write_status "$1" "$2" "${3:-}" "${4:-}"
     rm -f "$TRIGGER"
     [ "$1" = "succeeded" ] && exit 0 || exit 1
