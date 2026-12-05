@@ -55,8 +55,12 @@ there() { [ -e "$1" ] || [ -L "$1" ]; }
 swap() { "$APP/venv/bin/python" -m core.restore_swap "$@"; }
 
 # systemd refuses a service more than 5 starts in 10 seconds, whoever asked for them. Wait that
-# out and ask once more before giving up.
+# out and ask once more before giving up. MB waits at its door while this holds the maintenance
+# lock alone, so it is let go first: every move is done by the time MB is started.
 start_mb() {
+    # Whether or not JOBS says so yet: it can be held a moment before it is written down.
+    flock -u 8 2>/dev/null || true
+    JOBS=2
     sudo "$SYSTEMCTL" start murphys-bench && return 0
     echo "  it did not start; trying once more in ${RESTORE_PAUSE:-11} seconds" >&2
     sleep "${RESTORE_PAUSE:-11}"
@@ -76,11 +80,12 @@ finish() {
             BEGUN=0; STOPPED=0
             swap end
             echo "RESTORE KEPT: $SAFE"
-        elif [ "$BEGUN" = 1 ] && [ "$JOBS" = 2 ] && ! flock -w 300 8; then
+        elif [ "$BEGUN" = 1 ] && [ "$JOBS" = 2 ] && ! flock -w "${RESTORE_JOB_WAIT:-300}" 8; then
             # A job came in while MB was being checked, and is still at it.
             outcome="A background job was still running, so your data could not be put back. The restored data is live."
             BEGUN=0; STOPPED=0
             swap end
+            start_mb || outcome="$outcome Murphy's Bench could not be started: run sudo $SYSTEMCTL start murphys-bench"
             echo "RESTORE KEPT: $SAFE"
         elif [ "$BEGUN" = 1 ]; then
             case "$(phase)" in swapping|swapped) outcome="Your data was put back as it was." ;; esac

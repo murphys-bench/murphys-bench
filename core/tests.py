@@ -34,6 +34,22 @@ def _venv_in(folder):
     python.chmod(0o755)
 
 
+def _line_within(stream, text, seconds):
+    """Whether a line holding `text` comes out of `stream` within `seconds`, without hanging if not."""
+    import queue
+    import threading
+    import time
+    lines = queue.Queue()
+    threading.Thread(target=lambda: [lines.put(line) for line in stream], daemon=True).start()
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            if text in lines.get(timeout=max(0.01, end - time.monotonic())):
+                return True
+        except queue.Empty:
+            return False
+
+
 def _flock_on_path(tmp_path):
     """Linux has flock; a Mac running the tests doesn't. This one takes the same locks."""
     import os
@@ -24050,7 +24066,11 @@ class _PretendServer:
                'ALLOWED_HOSTS=localhost\nTIMEZONE=America/Los_Angeles\n')
         (app / '.env').write_text(env + '# from the backup\n')
         self.stubs.mkdir()
-        (self.stubs / 'sudo').write_text('#!/bin/bash\necho "${@: -2:1}" >> "$MB_TEST/service"\n')
+        # MB, started, waits at its door while anything holds the maintenance lock alone.
+        (self.stubs / 'sudo').write_text(
+            '#!/bin/bash\nverb="${@: -2:1}"\nlock="$MB_TEST/app/logs/maintenance.lock"\n'
+            'if [ "$verb" = start ] && [ -e "$lock" ] && ! { flock -n -s 9; } 9<"$lock"; then verb=start-locked-out; fi\n'
+            'echo "$verb" >> "$MB_TEST/service"\n')
         (self.stubs / 'systemctl').write_text('#!/bin/bash\nexit 0\n')
         # The sign-in page: there while the service runs, unless a test says what else to answer.
         (self.stubs / 'curl').write_text(
@@ -24148,7 +24168,10 @@ class _PretendServer:
             db = Path(tmp) / 'db.sqlite3'
             tables = {r[0] for r in _rows(db, 'SELECT name FROM sqlite_master')} if db.exists() else set()
             recent = _rows(db, 'SELECT note FROM recent') if 'recent' in tables else None
-        seen = {'database': 'users' in str(tables) and 'site_settings' in tables, 'recent': recent, 'photos': sorted(p.name for p in (at / 'protected').rglob('*.jpg')),
+            # MB's own, by exact name, and migrated: not just any database with lookalike tables.
+            database = ({'users', 'site_settings', 'django_migrations'} <= tables and
+                        _rows(db, "SELECT count(*) FROM django_migrations WHERE app = 'core'")[0][0] > 100)
+        seen = {'database': database, 'recent': recent, 'photos': sorted(p.name for p in (at / 'protected').rglob('*.jpg')),
                 'logo': text('media', 'logo.png'), 'rclone': text('.rclone.conf'),
                 'schedule': (text('backup-config.env') or '').split('\n')[0][:30]}
         live = {'database': True, 'recent': [('late work',)], 'photos': ['photo.jpg', 'since.jpg'], 'logo': 'new logo',
@@ -24266,7 +24289,7 @@ def test_a_restore_that_fails_at_any_step_leaves_mb_as_it_was(server_template, t
         steps = (one.folder / 'steps').read_text().split('\n')
         step = steps[n - 1][:160] if len(steps) > n else None
         state, env_text = one.looks(), (one.app / '.env').read_text() if (one.app / '.env').exists() else ''
-        whole_env = {'live': live_env, 'restored': backup_env}.get(state) == env_text
+        whole_env = state in ('live', 'restored') and {'live': live_env, 'restored': backup_env}[state] == env_text
         wrong = []
         if cut_off:
             if state not in ('live', 'restored') or not whole_env:
@@ -25060,17 +25083,28 @@ def test_nothing_that_came_in_through_the_door_is_running_when_the_swap_is(serve
     """CodeRabbit on #128: a program outside MB's jobs (a manage.py shell) could look, find nothing
     to do, and open the database while a swap began. Every process now keeps a share of the lock."""
     import subprocess
-    import time
     shell = subprocess.Popen([server.app / 'venv' / 'bin' / 'python', '-c',
-                              'import os, sys, time; os.environ["DJANGO_SETTINGS_MODULE"] = "murphys_bench.settings"; '
+                              'import os, sys; os.environ["DJANGO_SETTINGS_MODULE"] = "murphys_bench.settings"; '
                               'sys.path.insert(0, "."); import django; django.setup(); print("in", flush=True); '
-                              'time.sleep(4)'], cwd=server.app, env=server.env(), stdout=subprocess.PIPE, text=True)
-    assert shell.stdout.readline().strip() == 'in'
-    began = time.monotonic()
-    run, out = server.restore()
-    shell.wait()
-    assert run.returncode == 0 and server.looks() == 'restored', out
-    assert time.monotonic() - began > 2.5 and 'waiting for a background job' in out
+                              'sys.stdin.readline()'], cwd=server.app, env=server.env(), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True)
+    run = None
+    try:
+        assert _line_within(shell.stdout, 'in', 60)
+        run = server.start()
+        assert _line_within(run.stdout, 'waiting for a background job', 60)
+        # It waits, for as long as the shell is open: nothing has been moved.
+        record = json.loads((server.app / 'logs' / 'restore-swap.json').read_text())
+        assert server.looks() == 'live' and record['phase'] == 'stopped', record
+        shell.stdin.write('\n')
+        shell.stdin.flush()
+        assert run.wait(timeout=180) == 0 and server.looks() == 'restored'
+    finally:
+        for process in (shell, run):
+            if process is not None and process.poll() is None:
+                process.kill()
+            if process is not None:
+                process.wait()
 
 
 def test_restored_data_that_was_worked_on_is_never_taken_back(server):
@@ -25087,7 +25121,8 @@ def test_restored_data_that_was_worked_on_is_never_taken_back(server):
     assert server.looks(server.safe()[0]) == 'live' and server.service()[-1] == 'start'
 
 
-@pytest.mark.parametrize('case', ['stop fails', 'worked on', 'page loads late', 'never started', 'was down and still is'])
+@pytest.mark.parametrize('case', ['stop fails', 'worked on', 'page loads late', 'never started', 'was down and still is',
+                                  'a job holds on'])
 def test_a_cut_off_restore_is_finished_honestly(server, monkeypatch, case):
     """CodeRabbit on #128: success was reported when MB did not start, or when the page check
     failed and MB could not be stopped; and work done before the check could be undone."""
@@ -25118,16 +25153,26 @@ def test_a_cut_off_restore_is_finished_honestly(server, monkeypatch, case):
             con.close()
         return not ((case == 'stop fails' and verb == 'stop') or (case == 'never started' and verb == 'start'))
     monkeypatch.setattr(restore_swap, '_service', service)
+    if case == 'a job holds on':
+        take = restore_swap._take
+        monkeypatch.setattr(restore_swap, '_take', lambda fd, wait, *kind: False if wait == 300 else take(fd, wait, *kind))
     monkeypatch.setattr(restore_swap, 'sign_in_page', lambda app: '200' if case == 'page loads late' and len(services) else '500')
     monkeypatch.setattr(restore_swap.time, 'sleep', lambda s: None)
     message = restore_swap.recover_if_needed(server.app)
     status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
     if case == 'page loads late':
         assert server.looks() == 'restored' and status['state'] == 'succeeded'
+    elif case == 'worked on':
+        assert server.looks() == 'restored' and status['state'] == 'failed', message
+        assert 'already being worked on' in message
+        assert 'typed' in {r[0] for r in _rows(server.app / 'db.sqlite3', 'SELECT name FROM sqlite_master')}
     else:
         assert server.looks() == 'restored' and status['state'] == 'failed', message
         assert {'stop fails': 'could not be stopped', 'worked on': 'already being worked on',
-                'never started': 'could not be started', 'was down and still is': 'did not before'}[case] in message
+                'never started': 'could not be started', 'was down and still is': 'did not before',
+                'a job holds on': 'did not finish in time'}[case] in message
+        if case == 'a job holds on':
+            assert services[-2:] == ['stop', 'start'], services
     assert restore_swap.read(server.app) is None
 
 
@@ -25157,7 +25202,7 @@ def test_after_a_power_cut_mb_starting_does_not_lock_out_the_job_that_finishes_i
         'r.in_the_service = lambda: True; r.before_anything_opens_the_database("."); print("up", flush=True); '
         'time.sleep(900)')], cwd=server.app, env=server.env(), stdout=subprocess.PIPE, text=True)
     try:
-        assert mb.stdout.readline().strip() == 'up'
+        assert _line_within(mb.stdout, 'up', 60)
         began = time.monotonic()
         run = server.python('manage.py', 'check_sla_overdue')
         assert run.returncode == 0 and '[SLA]' in run.stdout, run.stdout + run.stderr
@@ -25165,4 +25210,18 @@ def test_after_a_power_cut_mb_starting_does_not_lock_out_the_job_that_finishes_i
         assert server.looks() == 'restored' and restore_swap.read(server.app) is None
     finally:
         mb.kill()
+        mb.wait()
+
+
+def test_a_job_holding_on_after_a_failed_check_leaves_mb_running(server):
+    """CodeRabbit on #128: the page check failed, MB was stopped to put the data back, and a job
+    that came in meanwhile did not finish in time. The data stayed and MB stayed stopped."""
+    (server.folder / 'answer').write_text(
+        'if [ "$(grep -c start "$MB_TEST/service")" -lt 2 ]; then printf 200; exit 0; fi\n'
+        'if [ ! -e "$MB_TEST/holding" ]; then : > "$MB_TEST/holding"\n'
+        '  ( exec 9<"$MB_TEST/app/logs/maintenance.lock"; flock -s 9; sleep 15 ) >/dev/null 2>&1 &\n'
+        '  sleep 1; fi\nprintf 500\n')
+    run, out = server.restore(RESTORE_JOB_WAIT='1')
+    assert run.returncode != 0 and 'A background job was still running' in out, out
+    assert server.looks() == 'restored' and server.service()[-2:] == ['stop', 'start'], server.service()
 

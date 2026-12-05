@@ -341,23 +341,30 @@ def recover(app, jobs=None):
             try:
                 if not _service('stop'):
                     failed = "the sign-in page does not load, and Murphy's Bench could not be stopped to put your data back"
-                elif not _take(jobs, 300):
-                    failed = 'the sign-in page does not load, and a background job did not finish in time to put your data back'
                 else:
-                    try:
-                        undo(app)
-                    except InUse:
-                        failed = 'the sign-in page does not load, and the restored data was already being worked on, so it was kept'
-                    started = False
+                    started = False                  # so that it is started again, whatever comes next
+                    if not _take(jobs, 300):
+                        failed = ('the sign-in page does not load, and a background job did not finish in time to '
+                                  'put your data back')
+                    else:
+                        try:
+                            undo(app)
+                        except InUse:
+                            failed = ('the sign-in page does not load, and the restored data was already being '
+                                      'worked on, so it was kept')
             except BaseException:
                 if own_jobs:
                     os.close(jobs)
                 raise
     if jobs is not None and own_jobs:
         os.close(jobs)
+        jobs = None
     plan = read(app)
     kept = plan['phase'] in ('swapped', 'accepted')
     if not started:
+        # MB waits at its door while the lock is held alone, and nothing is moved from here on.
+        if jobs is not None:
+            fcntl.flock(jobs, fcntl.LOCK_UN)
         started = _start_mb()
         if started and kept and not failed and not plan.get('was_up') and not _wait_for_sign_in(app):
             # Nothing to go back to that worked, so it stays; but it is not said to have worked.
@@ -473,9 +480,9 @@ def held_share(app, patience=1800):
                 os.close(fd)
                 raise SwapError('a restore has had the data to itself for too long')
             _SHARES[key] = fd
-        if read(app) is None:
+        plan = read(app)                         # once: a restore finishing can remove it meanwhile
+        if plan is None:
             return
-        plan = read(app)
         if plan['phase'] in ('swapped', 'accepted') and (in_the_service() or _owner_is_alive(plan)):
             return
         recover_if_needed(app)
