@@ -90,7 +90,8 @@ with open(os.environ["STATUS_OUT"], "w") as f:
 PY
 }
 
-log(){ echo "$(date "+%F %T") $*" | tee -a "$LOG"; }
+# With the offset from UTC, so Settings can show the line in the shop's time.
+log(){ echo "$(date "+%F %T %z") $*" | tee -a "$LOG"; }
 fail(){ log "BACKUP FAILED: $*"; emit_status failed; hc_ping /fail; exit 1; }
 
 mkdir -p "$STAGE"

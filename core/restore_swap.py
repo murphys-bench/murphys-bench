@@ -229,7 +229,7 @@ def recover(app):
         outcome += " Murphy's Bench could not be started: run sudo systemctl start murphys-bench"
     message = f'A restore was cut off in the middle, by a power cut or by being stopped outright. {outcome}'
     with open(app / 'logs' / 'restore.log', 'a') as f:
-        f.write(f'{time.strftime("%F %T")} restore: {message}\n')
+        f.write(f'{time.strftime("%F %T %z")} restore: {message}\n')
     _tell(app, 'succeeded' if kept else 'failed', message, kept)
     end(app)
     return message

@@ -47,7 +47,8 @@ WHY=""          # the reason, for the last line and the Restore panel
 WORK=""; SAFE=""
 BEGUN=0; STOPPED=0; STARTED=0; ACCEPTED=0
 
-log()  { echo "$(date '+%F %T') restore: $*"; }
+# With the offset from UTC, so Settings can show the line in the shop's time.
+log()  { echo "$(date '+%F %T %z') restore: $*"; }
 fail() { WHY="$*"; exit 1; }
 there() { [ -e "$1" ] || [ -L "$1" ]; }
 swap() { "$APP/venv/bin/python" -m core.restore_swap "$@"; }

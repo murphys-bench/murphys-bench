@@ -70,8 +70,10 @@ class Command(ShopTimeCommand):
         out_dir = opts['output'] or os.path.join(base_dir, 'backups')
         os.makedirs(out_dir, exist_ok=True)
 
-        ts = timezone.localtime().strftime('%Y%m%d-%H%M%S')
+        # With the offset from UTC: on the night the clocks go back, 1:30 AM happens twice.
+        ts = timezone.localtime().strftime('%Y%m%d-%H%M%S%z')
         archive = os.path.join(out_dir, f'mb-export-{ts}.tar.gz')
+        ours = False                             # whether the file at `archive` is this run's
 
         stage = tempfile.mkdtemp(prefix='mb-export-', dir=out_dir)
         try:
@@ -132,7 +134,9 @@ class Command(ShopTimeCommand):
             self._write_readme(stage, ts, exported, total_rows,
                                opts['include_secrets'], media_note)
 
-            with tarfile.open(archive, 'w:gz') as tar:
+            # 'x': an export that is already there is somebody's, whatever it is called.
+            with tarfile.open(archive, 'x:gz') as tar:
+                ours = True
                 tar.add(stage, arcname=f'mb-export-{ts}')
 
             # Verify the archive is readable before declaring success.
@@ -141,8 +145,10 @@ class Command(ShopTimeCommand):
                     raise CommandError('export archive verified empty')
         except Exception as exc:
             shutil.rmtree(stage, ignore_errors=True)
-            if os.path.exists(archive):
+            if ours and os.path.exists(archive):
                 os.remove(archive)
+            if isinstance(exc, FileExistsError) and not ours:
+                raise CommandError(f'{archive} is already there, and was left as it is. Run the export again.')
             raise CommandError(f'export failed: {exc}')
         else:
             shutil.rmtree(stage, ignore_errors=True)

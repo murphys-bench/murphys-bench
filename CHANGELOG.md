@@ -24,6 +24,7 @@ the Unreleased entries move under that version and prod gets a single update.
 
 - Paid dates, invoiced dates, Reports, exports, mileage and days open use the shop's own day. From late afternoon Pacific they were already on tomorrow, so an evening payment could count in the wrong month.
 - A record's History, MB's log, the data export, the last backup, update and restore times, and the backup and update logs in Settings show the shop's time.
+- Two data exports made an hour apart on the night the clocks go back no longer share a name, and an export never replaces another.
 - The restore list reads backup times by the server's clock, so they are right when it differs from the shop's time zone.
 - "Keep newest N" never deletes the backup it just made, even if the server's clock was set back.
 - Only one backup runs at a time. A scheduled backup and "Back up now" could overlap.
