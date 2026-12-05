@@ -175,11 +175,9 @@ def server_log(text):
     hour that comes twice when the clocks go back can't be told from its double."""
     if not text:
         return text
-    server = None if clock_mismatch() is None else server_timezone()
+    server = server_timezone()
 
     def moved(match):
-        if match[2] is None and server is None:
-            return match[0]
         try:
             if match[2]:
                 stamp = datetime.strptime(match[1] + match[2], '%Y-%m-%d %H:%M:%S %z')
