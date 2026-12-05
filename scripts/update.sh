@@ -17,7 +17,8 @@ APP="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENV="$APP/venv/bin"
 cd "$APP"
 
-log()  { echo "$(date '+%F %T') update: $*"; }
+# With the offset from UTC, so Settings can show the line in the shop's time.
+log()  { echo "$(date '+%F %T %z') update: $*"; }
 fail() { echo "UPDATE FAILED: $*" >&2; exit 1; }
 
 # manual_abort: rollback itself failed — the worst case. Tell the human exactly

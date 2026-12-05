@@ -18,6 +18,8 @@ from django.utils import timezone
 from django.templatetags.static import static
 from django.utils.safestring import mark_safe
 
+from core.shop_time import server_log, stored_time
+
 register = template.Library()
 log = logging.getLogger('core')
 
@@ -194,6 +196,16 @@ _DEVICE_ICONS = {
     'mobile': 'device-mobile', 'tablet': 'device-tablet', 'printer': 'printer',
     'wifi': 'wifi', 'question': 'help',
 }
+
+
+@register.filter
+def shop_time(value):
+    """A time kept as UTC text (the backup, update and restore status files), shown on
+    the shop's clock."""
+    return stored_time(value)
+
+
+register.filter('server_log', server_log)
 
 
 @register.filter

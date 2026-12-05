@@ -10,6 +10,8 @@ from django.conf import settings as django_settings
 from django.core.files.storage import FileSystemStorage
 import os
 
+from .shop_time import default_time_zone, validate_time_zone
+
 
 def attachment_upload_path(instance, filename):
     ct = instance.content_type
@@ -1918,7 +1920,7 @@ class PaymentChargeAttempt(models.Model):
         return self.sale.sale_number if self.sale_id else self.work_order.work_order_number
 
     def __str__(self):
-        return f'{self.host_number} — {self.get_result_display()} ({self.initiated_at:%Y-%m-%d %H:%M})'
+        return f'{self.host_number} — {self.get_result_display()} ({timezone.localtime(self.initiated_at):%Y-%m-%d %H:%M})'
 
 
 class InvoiceNinjaRequest(models.Model):
@@ -2081,7 +2083,7 @@ class CredentialAccessLog(models.Model):
         ordering = ['-accessed_at']
 
     def __str__(self):
-        return f'{self.user} {self.action} "{self.credential.name}" at {self.accessed_at}'
+        return f'{self.user} {self.action} "{self.credential.name}" at {timezone.localtime(self.accessed_at):%Y-%m-%d %H:%M}'
 
 
 class DeviceCredentialAccessLog(models.Model):
@@ -2110,7 +2112,7 @@ class DeviceCredentialAccessLog(models.Model):
         ordering = ['-accessed_at']
 
     def __str__(self):
-        return f'{self.user} {self.action} credentials on "{self.device.name}" at {self.accessed_at}'
+        return f'{self.user} {self.action} credentials on "{self.device.name}" at {timezone.localtime(self.accessed_at):%Y-%m-%d %H:%M}'
 
 
 class MFAResetLog(models.Model):
@@ -2138,7 +2140,7 @@ class MFAResetLog(models.Model):
 
     def __str__(self):
         who = self.actor or 'CLI break-glass'
-        return f'MFA reset for {self.target} by {who} ({self.source}) at {self.created_at}'
+        return f'MFA reset for {self.target} by {who} ({self.source}) at {timezone.localtime(self.created_at):%Y-%m-%d %H:%M}'
 
 
 def reset_user_mfa(target, actor=None, source='web', note=''):
@@ -2600,6 +2602,10 @@ class SiteSettings(models.Model):
         help_text='City, State ZIP, e.g. Silverton, OR 97381')
     company_phone = models.CharField(max_length=50, blank=True, default='')
     company_email = models.EmailField(blank=True, default='')
+    time_zone = models.CharField(
+        max_length=64, default=default_time_zone, validators=[validate_time_zone],
+        help_text='The zone MB works out dates and times in, e.g. America/Los_Angeles.',
+    )
     company_logo = models.ImageField(
         upload_to='company/', blank=True, null=True,
         help_text='PNG or JPG. Displayed on quotes, receipts, and repair reports.',
@@ -3375,7 +3381,7 @@ class InboundEmailLog(models.Model):
         ]
 
     def __str__(self):
-        return f'{self.from_email} → {self.status} ({self.created_at:%Y-%m-%d %H:%M})'
+        return f'{self.from_email} → {self.status} ({timezone.localtime(self.created_at):%Y-%m-%d %H:%M})'
 
 
 class KBCategory(models.Model):

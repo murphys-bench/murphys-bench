@@ -11,8 +11,8 @@ Example crontab:
 """
 import logging
 
-from django.core.management.base import BaseCommand
 from django.utils import timezone
+from core.management.base import ShopTimeCommand
 from core.models import SiteSettings, Ticket
 
 logger = logging.getLogger(__name__)
@@ -53,7 +53,7 @@ def auto_close_resolved(now=None):
     return len(closed)
 
 
-class Command(BaseCommand):
+class Command(ShopTimeCommand):
     help = 'Check for newly overdue tickets and report counts; auto-close resolved tickets past the reopen window.'
 
     def handle(self, *args, **options):
@@ -68,7 +68,7 @@ class Command(BaseCommand):
             self.stderr.write('[CLOSE] auto-close failed; see app log.')
         else:
             if closed:
-                self.stdout.write(f'[CLOSE] {now:%Y-%m-%d %H:%M} — {closed} resolved ticket(s) closed (reopen window expired).')
+                self.stdout.write(f'[CLOSE] {timezone.localtime(now):%Y-%m-%d %H:%M} — {closed} resolved ticket(s) closed (reopen window expired).')
 
     def _sla_report(self, now):
         # Single source of truth — mirrors Ticket.is_overdue (incl. first_responded_at).
@@ -79,9 +79,9 @@ class Command(BaseCommand):
 
         self.stdout.write(
             self.style.WARNING(
-                f'[SLA] {now:%Y-%m-%d %H:%M} — {total} overdue ticket(s), {unacked} unacknowledged.'
+                f'[SLA] {timezone.localtime(now):%Y-%m-%d %H:%M} — {total} overdue ticket(s), {unacked} unacknowledged.'
             )
         )
         if unacked:
             for ticket in overdue_qs.filter(overdue_acknowledged_at__isnull=True).select_related('client')[:20]:
-                self.stdout.write(f'  ⚠  {ticket.ticket_number} — {ticket.client.name} — due {ticket.due_at:%Y-%m-%d %H:%M}')
+                self.stdout.write(f'  ⚠  {ticket.ticket_number} — {ticket.client.name} — due {timezone.localtime(ticket.due_at):%Y-%m-%d %H:%M}')

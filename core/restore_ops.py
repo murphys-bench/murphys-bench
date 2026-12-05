@@ -66,6 +66,8 @@ def taken_at(name: str):
     name. Returns an aware datetime, or None if it cannot be read.
     """
     from django.utils import timezone
+
+    from .shop_time import server_timezone
     m = re.search(r'(\d{8})-(\d{6})\.tar\.gz$', name or '')
     if not m:
         return None
@@ -73,8 +75,8 @@ def taken_at(name: str):
         naive = datetime.datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M%S')
     except ValueError:
         return None
-    # mb_backup.sh stamps local server time.
-    return timezone.make_aware(naive, timezone.get_current_timezone())
+    # mb_backup.sh stamps the server's clock, whatever zone the shop picked in Settings.
+    return timezone.make_aware(naive, server_timezone())
 
 
 def read_status() -> dict:

@@ -6,13 +6,13 @@ and could be missing on a fresh box, after a restore, or after a disk wipe — i
 which case mb_backup.sh would silently fall back to local-only. Running this on
 every deploy keeps the on-disk files in sync with the configured destination.
 """
-from django.core.management.base import BaseCommand
 
+from core.management.base import ShopTimeCommand
 from core import backup_ops
 from core.models import SiteSettings
 
 
-class Command(BaseCommand):
+class Command(ShopTimeCommand):
     help = 'Render backup-config.env (+ .rclone.conf) from SiteSettings.'
 
     def handle(self, *args, **options):

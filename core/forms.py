@@ -2,6 +2,7 @@ from django import forms
 from django.core.files.uploadedfile import UploadedFile
 from django.urls import reverse
 from .models import WorkOrder, Client, Contact, ContactPhone, Device, Ticket, RepairType, HelpTopic, SLAPlan, KBCategory, KBArticle, Mileage, SiteSettings, Prospect, Estimate, DeviceType, Contract, SendingAddress
+from .shop_time import shop_timezone, time_zone_choices
 
 
 MAX_LOGO_DIMENSION = 2000  # px on either side — generous; we display-fit anything under this
@@ -684,7 +685,21 @@ _SS_CHECK = 'h-4 w-4 text-blue-600 border-gray-300 rounded'
 _SS_SELECT = 'px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 text-sm'
 
 
-class CompanySettingsForm(forms.ModelForm):
+class SiteSettingsForm(forms.ModelForm):
+    """Every Settings card edits one part of the same row, so each saves only its own fields.
+    Saving the whole row wrote back every other card's values as they were when this request
+    began, undoing anything someone else had saved in between."""
+
+    def save(self, commit=True):
+        site = super().save(commit=False)
+        if commit:
+            many = {f.name for f in site._meta.many_to_many}
+            site.save(update_fields=[name for name in self._meta.fields if name not in many])
+            self.save_m2m()
+        return site
+
+
+class CompanySettingsForm(SiteSettingsForm):
     class Meta:
         model = SiteSettings
         fields = ['company_name', 'company_address_line1', 'company_address_line2', 'company_phone', 'company_email', 'company_logo']
@@ -697,7 +712,26 @@ class CompanySettingsForm(forms.ModelForm):
         }
 
 
-class OutboundEmailSettingsForm(forms.ModelForm):
+class TimeZoneForm(SiteSettingsForm):
+    """On its own, with its own Save. As one more field of the Company form, saving a new
+    phone number also saved whatever zone that page happened to be showing: an older one,
+    or the stand-in shown when this server doesn't know the saved zone."""
+    time_zone = forms.ChoiceField(label='Time zone')
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The zone in force, which is not the saved one if this server doesn't know that.
+        current = str(shop_timezone())
+        self.fields['time_zone'].choices = time_zone_choices(current)
+        self.initial['time_zone'] = current
+        self.unknown = '' if self.instance.time_zone == current else self.instance.time_zone
+
+    class Meta:
+        model = SiteSettings
+        fields = ['time_zone']
+
+
+class OutboundEmailSettingsForm(SiteSettingsForm):
     # Kind → SiteSettings field. One picker per kind of outgoing email on the
     # Outbound Email tab; blank means the default sending address.
     FROM_KIND_FIELDS = [
@@ -788,7 +822,7 @@ class SendingAddressForm(forms.ModelForm):
         return cleaned
 
 
-class InboundEmailSettingsForm(forms.ModelForm):
+class InboundEmailSettingsForm(SiteSettingsForm):
     class Meta:
         model = SiteSettings
         fields = [
@@ -813,7 +847,7 @@ class InboundEmailSettingsForm(forms.ModelForm):
         }
 
 
-class AttachmentSettingsForm(forms.ModelForm):
+class AttachmentSettingsForm(SiteSettingsForm):
     class Meta:
         model = SiteSettings
         fields = [
@@ -834,7 +868,7 @@ class AttachmentSettingsForm(forms.ModelForm):
         }
 
 
-class SecuritySettingsForm(forms.ModelForm):
+class SecuritySettingsForm(SiteSettingsForm):
     class Meta:
         model = SiteSettings
         fields = ['require_mfa']
@@ -843,7 +877,7 @@ class SecuritySettingsForm(forms.ModelForm):
         }
 
 
-class MileageSettingsForm(forms.ModelForm):
+class MileageSettingsForm(SiteSettingsForm):
     class Meta:
         model = SiteSettings
         fields = ['google_maps_api_key', 'shop_address']
@@ -853,7 +887,7 @@ class MileageSettingsForm(forms.ModelForm):
         }
 
 
-class InvoiceNinjaSettingsForm(forms.ModelForm):
+class InvoiceNinjaSettingsForm(SiteSettingsForm):
     class Meta:
         model = SiteSettings
         fields = ['invoice_ninja_enabled', 'invoice_ninja_url', 'invoice_ninja_token']
@@ -867,7 +901,7 @@ class InvoiceNinjaSettingsForm(forms.ModelForm):
 _WEEKDAY_TOKENS = {'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'}
 
 
-class BackupSettingsForm(forms.ModelForm):
+class BackupSettingsForm(SiteSettingsForm):
     class Meta:
         model = SiteSettings
         fields = [
@@ -959,7 +993,7 @@ class BackupSettingsForm(forms.ModelForm):
 _HEX_INPUT = 'w-20 border border-gray-300 rounded px-2 py-1 text-sm font-mono focus:outline-none focus:ring-1 focus:ring-blue-500'
 
 
-class ColorSettingsForm(forms.ModelForm):
+class ColorSettingsForm(SiteSettingsForm):
     class Meta:
         model = SiteSettings
         fields = [
@@ -981,7 +1015,7 @@ class ColorSettingsForm(forms.ModelForm):
         return validate_logo_upload(self.cleaned_data.get('login_logo'))
 
 
-class EmailBrandingForm(forms.ModelForm):
+class EmailBrandingForm(SiteSettingsForm):
     """Outgoing-email appearance — independent of the app's look."""
     class Meta:
         model = SiteSettings
@@ -999,7 +1033,7 @@ class EmailBrandingForm(forms.ModelForm):
         self.fields['email_logo'].required = False
 
 
-class SLADefaultsForm(forms.ModelForm):
+class SLADefaultsForm(SiteSettingsForm):
     """Client-type default SLA (SLA Plans tab) — drives the response clock every
     new ticket gets at creation, keyed solely on Client.client_type."""
     class Meta:

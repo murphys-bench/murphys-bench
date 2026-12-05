@@ -91,14 +91,15 @@ The installer:
 1. Installs Python, nginx, Git, PDF-rendering libraries, and other system packages.
 2. Creates a Python virtual environment.
 3. Installs the Python dependencies.
-4. Creates `.env` with unique application and encryption keys.
-5. Runs database migrations.
-6. Collects static files.
-7. Creates the initial superuser.
-8. Seeds obviously-fake demo data, so the app is usable immediately (skip with `--no-demo-data`).
-9. Runs Django checks and the test suite.
-10. Installs and starts the Gunicorn systemd service.
-11. Configures and enables the nginx site.
+4. Asks for the shop's time zone and sets the server's clock to it.
+5. Creates `.env` with unique application and encryption keys.
+6. Runs database migrations.
+7. Collects static files.
+8. Creates the initial superuser.
+9. Seeds obviously-fake demo data, so the app is usable immediately (skip with `--no-demo-data`).
+10. Runs Django checks and the test suite.
+11. Installs and starts the Gunicorn systemd service.
+12. Configures and enables the nginx site.
 
 The installer preserves an existing `.env` when rerun. Review the script before rerunning it on a system whose web-server configuration has been changed manually.
 
@@ -280,12 +281,15 @@ DEBUG=False
 SECRET_KEY=<generated-secret-key>
 FIELD_ENCRYPTION_KEY=<generated-encryption-key>
 ALLOWED_HOSTS=192.168.1.50
+TIMEZONE=America/Los_Angeles
 
 SECURE_SSL_REDIRECT=False
 SESSION_COOKIE_SECURE=False
 CSRF_COOKIE_SECURE=False
 SECURE_HSTS_SECONDS=0
 ```
+
+Set `TIMEZONE` to the shop's time zone, and put the server's clock on the same one so the logs and scheduled backups match: `sudo timedatectl set-timezone America/Los_Angeles`.
 
 For a plain-HTTP LAN installation, the cookie settings must be explicitly disabled. Browsers will not send cookies marked `Secure` over HTTP.
 
