@@ -23297,10 +23297,10 @@ def test_the_data_export_is_in_the_shops_time(tmp_path, client_obj, at, pacific)
     Ticket.objects.filter(pk=ticket.pk).update(created_at=stamp, closed_at=None)
     call_command('export_data', output=str(tmp_path), no_media=True, stdout=io.StringIO())
     archive = next(tmp_path.glob('mb-export-*.tar.gz'))
-    assert archive.name == 'mb-export-20261203-183000.tar.gz'
+    assert archive.name == 'mb-export-20261203-183000-0800.tar.gz'
     with tarfile.open(archive) as tar:
         def read(name):
-            return tar.extractfile(f'mb-export-20261203-183000/{name}').read().decode()
+            return tar.extractfile(f'mb-export-20261203-183000-0800/{name}').read().decode()
         row = next(csv.DictReader(io.StringIO(read('csv/Ticket.csv'))))
         readme = read('README.txt')
         everything = ''.join(read(m.name.split('/', 1)[1]) for m in tar.getmembers() if m.name.endswith('.csv'))
@@ -23620,3 +23620,53 @@ def test_the_logs_in_settings_are_in_the_shops_time(monkeypatch, pacific, server
                 f'{name}_status': {'state': 'failed', 'log_tail': log}})
             assert f'{shown} === backup start' in page
             assert 'integrity=ok at 2026-12-04 02:30:00' in page and '2026-99-99 02:30:00' in page
+
+
+@pytest.mark.django_db
+def test_an_export_never_replaces_another(tmp_path, at, pacific):
+    """1:30 AM comes twice when the clocks go back, and the second export replaced the first."""
+    import io
+    from django.core.management import CommandError, call_command
+    SiteSettings.get()
+
+    def export():
+        call_command('export_data', output=str(tmp_path), no_media=True, stdout=io.StringIO())
+    for utc in ('2026-11-01T08:30', '2026-11-01T09:30'):
+        at(utc)
+        export()
+    names = ['mb-export-20261101-013000-0700.tar.gz', 'mb-export-20261101-013000-0800.tar.gz']
+    assert sorted(p.name for p in tmp_path.glob('mb-export-*')) == names
+    # The same moment again: refused, and what is there is left alone.
+    before = (tmp_path / names[1]).read_bytes()
+    with pytest.raises(CommandError, match='already there'):
+        export()
+    assert (tmp_path / names[1]).read_bytes() == before
+    assert sorted(p.name for p in tmp_path.glob('mb-export-*')) == names
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('server', ['America/New_York', 'America/Los_Angeles'])
+def test_a_log_line_from_the_hour_that_comes_twice(monkeypatch, pacific, server):
+    """Review of the split: the banner said 11:30 PM and the log line of the same update 10:30."""
+    from datetime import timezone as dt_timezone
+    from zoneinfo import ZoneInfo
+    from django.utils import timezone
+    from core.shop_time import server_log, stored_time
+    SiteSettings.get()
+    monkeypatch.setattr('core.shop_time.server_timezone', lambda: ZoneInfo(server))
+    with timezone.override('America/Los_Angeles'):
+        for hour in (5, 6, 8, 9, 10):
+            moment = datetime(2026, 11, 1, hour, 30, tzinfo=dt_timezone.utc)
+            line = f'{moment.astimezone(ZoneInfo(server)):%Y-%m-%d %H:%M:%S %z} update: DONE'
+            shown = server_log(line)
+            assert shown == f'{timezone.localtime(moment):%Y-%m-%d %H:%M:%S} update: DONE'
+            assert stored_time(moment.isoformat()).split(' ', 3)[3] == datetime.strptime(shown[11:16], '%H:%M').strftime('%-I:%M %p')
+
+
+def test_the_scripts_write_the_offset_on_their_log_lines(tmp_path):
+    import subprocess
+    for script in ('mb_backup', 'restore', 'update'):
+        line = next(x for x in (_repo_root() / 'scripts' / f'{script}.sh').read_text().split('\n')
+                    if re.match(r'log\(\) *\{', x))
+        out = subprocess.run(['bash', '-c', f'LOG={tmp_path}/log\n{line}\nlog hello'], capture_output=True, text=True).stdout
+        assert re.match(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4} .*hello', out), (script, out)

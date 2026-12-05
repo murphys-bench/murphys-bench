@@ -31,7 +31,8 @@ SYSTEMCTL=/usr/bin/systemctl
 APP="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$APP"
 
-log()  { echo "$(date '+%F %T') restore: $*"; }
+# With the offset from UTC, so Settings can show the line in the shop's time.
+log()  { echo "$(date '+%F %T %z') restore: $*"; }
 fail() { echo "RESTORE FAILED: $*" >&2; exit 1; }
 
 ARCHIVE="${1:-}"

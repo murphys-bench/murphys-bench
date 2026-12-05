@@ -165,19 +165,26 @@ def stored_time(value):
     return date_format(timezone.localtime(stamp), 'M j, Y g:i A')
 
 
-_LOG_STAMP = re.compile(r'(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d')
+_LOG_STAMP = re.compile(r'(?m)^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)( [+-]\d{4}\b)?')
 
 
 def server_log(text):
     """The end of a script's log as the shop reads it. The shell scripts stamp their lines with
-    the server's clock; where that isn't the shop's, each stamp is moved to the shop's."""
-    if not text or clock_mismatch() is None:
+    the server's clock and its offset from UTC, and each stamp is moved to the shop's time. Lines
+    from before the offset was written go by the server's clock as it is now, and one from the
+    hour that comes twice when the clocks go back can't be told from its double."""
+    if not text:
         return text
-    server = server_timezone()
+    server = None if clock_mismatch() is None else server_timezone()
 
     def moved(match):
+        if match[2] is None and server is None:
+            return match[0]
         try:
-            stamp = datetime.strptime(match[0], '%Y-%m-%d %H:%M:%S').replace(tzinfo=server)
+            if match[2]:
+                stamp = datetime.strptime(match[1] + match[2], '%Y-%m-%d %H:%M:%S %z')
+            else:
+                stamp = datetime.strptime(match[1], '%Y-%m-%d %H:%M:%S').replace(tzinfo=server)
         except ValueError:
             return match[0]
         return f'{timezone.localtime(stamp):%Y-%m-%d %H:%M:%S}'
