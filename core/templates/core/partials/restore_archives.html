@@ -20,7 +20,7 @@ an explicit button that names what was chosen, then the modal confirm.
         <tr>
             <td><input type="radio" name="archive_choice" value="{{ a.name }}" class="form-check-input" data-source="{{ a.source }}" data-label="{{ a.taken_at|date:'j M Y, H:i'|default:a.name }}" id="arc-{{ forloop.counter }}"></td>
             <td><label for="arc-{{ forloop.counter }}" class="mb-0">{% if a.taken_at %}{{ a.taken_at|date:"j M Y, H:i" }}{% if not a.has_offset %}*{% endif %} <span class="text-secondary">({{ a.taken_at|timesince }} ago)</span>{% else %}<span class="text-secondary">unknown</span>{% endif %}</label></td>
-            <td class="font-monospace small">{{ a.name }}</td>
+            <td class="font-monospace small">{{ a.name }}{% if a.incomplete %}<div class="text-warning font-sans-serif">Incomplete: the server had already lost some files when this was taken. The Backups panel named them at the time.</div>{% endif %}</td>
             <td class="text-secondary">{% if a.source == 'local' %}On this server{% elif a.source == 'onsite' %}Onsite{% else %}Offsite{% endif %}</td>
             <td class="text-end text-secondary">{{ a.size|filesizeformat }}</td>
         </tr>

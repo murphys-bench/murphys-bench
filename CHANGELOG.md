@@ -16,6 +16,10 @@ the Unreleased entries move under that version and prod gets a single update.
 - The installer asks for the shop's time zone and sets the server's clock to it. It used to write Pacific for everyone.
 - Settings warns when the server's clock is not on the shop's time, with the command that fixes it.
 
+### Removed
+
+- The S3 file-storage setting and the unused Local storage path, from Settings > Attachments. MB keeps its files on its own disk. Backups to S3 are unchanged.
+
 ### Security
 
 - The onsite backup password is no longer passed to rclone as an argument, where a timeout could show it in Settings. One that starts with a dash now works.
@@ -33,6 +37,9 @@ the Unreleased entries move under that version and prod gets a single update.
 - Restore stops if any saved password in the backup would be unreadable with this server's encryption key. Its old check passed with any key.
 - A restore that fails at any point puts your data back and starts MB again. It counts as done only when the sign-in page loads.
 - A restore cut off in the middle, by a power cut or by being killed, is put right by itself the next time any part of MB starts.
+- A restore writes down each step before taking it, and is finished from there if cut off. The Restore panel says how it ended, a full disk included.
+- Every file MB saves gets a name of its own, so a backup never holds a new file under a deleted one's record. People still see the name it was uploaded as.
+- A backup that finds files the server had already lost goes through, names them in the Backups panel, and is marked incomplete in its name. The newest complete backup is always kept.
 - A backup is refused when the attachments or media folder, or a file in it, is a link, because it would not hold what is there. A restore is refused when the backup lacks one.
 - An update that undoes itself stays on the data from before it, even if MB does not start.
 - When two restores are asked for at the same moment, one wins and the other is told so.

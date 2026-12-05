@@ -26,6 +26,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
@@ -33,10 +34,10 @@ from pathlib import Path
 from . import backup_ops
 
 # mb_backup.sh writes mb-backup-YYYYMMDD-HHMMSS-0800.tar.gz, the server's offset from UTC
-# last (older versions left it out); update.sh writes
-# preupdate-<ts>.tar.gz; restore.sh's own safety copies live in a directory, not
-# a tarball, so they are not offered here.
-ARCHIVE_RE = re.compile(r'^(mb-backup|preupdate)-(\d{8}-\d{6})([+-]\d{4})?\.tar\.gz\Z')
+# last (older versions left it out), and -incomplete before .tar.gz when the server had already
+# lost a file the database lists; update.sh writes preupdate-<ts>.tar.gz. The restore's own safety
+# copies live in a directory, not a tarball, so they are not offered here.
+ARCHIVE_RE = re.compile(r'^(mb-backup|preupdate)-(\d{8}-\d{6})([+-]\d{4})?(-incomplete)?\.tar\.gz\Z')
 
 SOURCES = ('local', 'onsite', 'offsite')
 
@@ -86,6 +87,12 @@ def taken_at(name: str):
     return timezone.make_aware(naive, server_timezone())
 
 
+def is_incomplete(name: str) -> bool:
+    """Marked so by the backup that made it: the server had already lost a file its database lists."""
+    m = ARCHIVE_RE.match(name or '')
+    return bool(m and m[4])
+
+
 def has_offset(name: str) -> bool:
     """Whether the name says which zone its time is in. One that doesn't reads wrong if the
     server's clock has been changed since."""
@@ -93,16 +100,37 @@ def has_offset(name: str) -> bool:
     return bool(m and m[3])
 
 
+FULL = 50 * 1024 * 1024        # free bytes under which the disk is said to be full
+
+
+def _disk_full() -> bool:
+    try:
+        return shutil.disk_usage(_base_dir()).free < FULL
+    except OSError:
+        return False
+
+
 def read_status() -> dict:
     try:
         status = json.loads(status_path().read_text())
     except Exception:
+        status = {}
+    record = _base_dir() / 'logs' / 'restore-swap.json'
+    if record.exists() and not operation_running():
+        # A restore that has not finished, and nobody is at it now: MB finishes it at its next start
+        # (core/restore.py). Until then this, and not what an older line says.
+        full = ' The disk is full: free some space, and it is finished then.' if _disk_full() else ''
+        return {'state': 'failed', 'kept': '', 'note': '', 'at': status.get('at', ''),
+                'message': 'A restore has not finished. Murphy\'s Bench finishes it the next time it or one of its '
+                           f'background jobs starts, within a few minutes.{full}'}
+    if not status:
         return {}
     if status.get('state') == 'running' and not is_running():
-        # Cut off while it was still getting ready. Had it begun to replace anything, MB would have
-        # put that right before it could show this (core/restore_swap.py), and said so here.
+        # Cut off while it was still getting ready: had it begun to replace anything, its record would
+        # still be there (above).
+        full = ' The disk is full.' if _disk_full() else ''
         status.update(state='failed', kept='', note='', message='It was stopped before it finished getting ready. '
-                                                                'Nothing was changed.')
+                                                                f'Nothing was changed.{full}')
     return status
 
 
@@ -149,7 +177,7 @@ def _list_local() -> list[dict]:
     out = []
     for p in d.iterdir():
         if p.is_file() and is_valid_archive_name(p.name):
-            out.append({'source': 'local', 'name': p.name, 'size': p.stat().st_size,
+            out.append({'source': 'local', 'name': p.name, 'size': p.stat().st_size, 'incomplete': is_incomplete(p.name),
                         'taken_at': taken_at(p.name), 'has_offset': has_offset(p.name)})
     return out
 
@@ -182,7 +210,7 @@ def _list_remote(site, source: str) -> tuple[list[dict], str]:
     for row in rows:
         name = row.get('Name') or ''
         if is_valid_archive_name(name):
-            out.append({'source': source, 'name': name, 'size': row.get('Size') or 0,
+            out.append({'source': source, 'name': name, 'size': row.get('Size') or 0, 'incomplete': is_incomplete(name),
                         'taken_at': taken_at(name), 'has_offset': has_offset(name)})
     return out, ''
 

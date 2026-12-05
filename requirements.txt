@@ -14,12 +14,6 @@ black==26.10.1
     # via -r requirements.in
 bleach==6.4.0
     # via -r requirements.in
-boto3==1.42.97
-    # via -r requirements.in
-botocore==1.42.97
-    # via
-    #   boto3
-    #   s3transfer
 brotli==1.2.1
     # via fonttools
 certifi==2026.10.19
@@ -52,7 +46,6 @@ django==5.2.17
     #   django-htmx
     #   django-otp
     #   django-phonenumber-field
-    #   django-storages
     #   django-two-factor-auth
 django-auditlog==3.3.0
     # via -r requirements.in
@@ -76,8 +69,6 @@ django-otp==1.7.0
     #   django-two-factor-auth
 django-phonenumber-field==8.5.0
     # via django-two-factor-auth
-django-storages==1.14.6
-    # via -r requirements.in
 django-two-factor-auth==1.18.1
     # via -r requirements.in
 factory-boy==3.3.0
@@ -96,10 +87,6 @@ iniconfig==2.3.0
     # via pytest
 isort==5.13.2
     # via -r requirements.in
-jmespath==1.1.0
-    # via
-    #   boto3
-    #   botocore
 markdown==3.10.2
     # via -r requirements.in
 mccabe==0.7.0
@@ -143,9 +130,7 @@ pytest-cov==4.1.0
 pytest-django==4.12.0
     # via -r requirements.in
 python-dateutil==2.9.0.post0
-    # via
-    #   botocore
-    #   django-auditlog
+    # via django-auditlog
 python-decouple==3.8
     # via -r requirements.in
 pytokens==0.4.1
@@ -156,8 +141,6 @@ qrcode==8.2
     #   django-two-factor-auth
 requests==2.33.0
     # via -r requirements.in
-s3transfer==0.16.1
-    # via boto3
 six==1.17.0
     # via python-dateutil
 sqlparse==0.6.0
@@ -169,9 +152,7 @@ tinycss2==1.5.1
 tinyhtml5==2.1.0
     # via weasyprint
 urllib3==2.8.0
-    # via
-    #   botocore
-    #   requests
+    # via requests
 weasyprint==70.0
     # via -r requirements.in
 webencodings==0.6.1

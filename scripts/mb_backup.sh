@@ -3,6 +3,18 @@
 # -> verified tar.gz, fail-loud, shipped off-box to the configured destination(s),
 #    then the local staging copy is deleted (the MB VM is never a destination).
 #
+# The steps (mb-docs/plans/backup-and-restore.md, section 3), marked `step N` below:
+#   1 share the maintenance lock (a restore waits for backups; a backup never runs during a swap)
+#   2 copy the database     3 copy the files
+#   4 check: every file the database lists is in the archive. Missing: take it again, up to 3 times.
+#     Missing twice running AND gone from the server: lost earlier; the backup goes through, names
+#     it, and is marked incomplete (-incomplete.tar.gz). Anything else still missing: fail.
+#   5 finish the archive on this disk     6 send it to each place, confirm it is there
+#   7 clear out old ones there: the newest N, plus the newest complete one, are kept
+#   8 tell the Backups panel
+# Cut off at any step, the half-made archive is in this run's own folder, which the next run
+# deletes; and nothing old has been cleared out anywhere the new one was not confirmed.
+#
 # Modes:
 #   mb_backup.sh                       full run: build → ship to all ENABLED dests → prune → delete
 #   mb_backup.sh --only onsite,offsite ship only to the listed enabled dest(s) (scheduler uses this
@@ -75,13 +87,15 @@ emit_status(){  # $1=state
     local size="$ARCHIVE_SIZE"
     [ -z "$size" ] && [ -f "$ARCHIVE" ] && size="$(du -h "$ARCHIVE" | cut -f1)"
     STATE="$1" SIZE="$size" DEST="$DEST_DESC" LOGFILE="$LOG" STATUS_OUT="$STATUS" WARNINGS_FILE="${RUN:+$RUN/warnings}" \
+    INCOMPLETE="${INCOMPLETE:-0}" ARCHIVE_NAME="$(basename "$ARCHIVE")" \
     "$APP/venv/bin/python" - <<'PY' 2>/dev/null || true
 import json, os
 from datetime import datetime, timezone
 state = os.environ["STATE"]
 out = {"state": state, "finished_at": datetime.now(timezone.utc).isoformat(),
        "size": os.environ.get("SIZE",""), "destination": os.environ.get("DEST",""),
-       "warnings": []}
+       "warnings": [], "incomplete": os.environ.get("INCOMPLETE") == "1",
+       "archive": os.environ.get("ARCHIVE_NAME", "")}
 # From a file: a long list in an environment variable is more than Linux lets a program start with.
 try:
     with open(os.environ["WARNINGS_FILE"]) as f:
@@ -103,14 +117,38 @@ log(){ echo "$(date "+%F %T %z") $*" | tee -a "$LOG"; }
 fail(){ log "BACKUP FAILED: $*"; emit_status failed; hc_ping /fail; exit 1; }
 # Worth knowing although the backup worked: in the log, and in the Backups panel.
 warn(){ log "WARNING: $*"; if [ -n "${RUN:-}" ]; then printf '%s\n' "$*" >> "$RUN/warnings"; fi; }
+# For the tests and the test server only: MB_BACKUP_TEST_CUT=N:kill ends this run outright when it
+# reaches step N, and N:fail makes that step fail, as a full disk would. MB_BACKUP_TEST_STEPS=FILE
+# lists the steps a run reaches.
+step(){
+    if [ -n "${MB_BACKUP_TEST_STEPS:-}" ]; then echo "$1" >> "$MB_BACKUP_TEST_STEPS"; fi
+    [ "${MB_BACKUP_TEST_CUT%%:*}" = "$1" ] || return 0
+    case "${MB_BACKUP_TEST_CUT#*:}" in
+        kill) kill -KILL $$ ;;
+        fail) fail "step $1 could not be done (No space left on device)" ;;
+    esac
+}
 
 mkdir -p "$STAGE"
 
 # This run's own folder. An update's snapshot and a shipped backup can start in the same
 # second, and sharing one file name, each deleted the other's.
-find "$STAGE" -maxdepth 1 -name 'run-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true   # left by a killed run
+# A run that was cut off left its folder, half-made archive and all. Each run holds a lock in its own
+# folder while it lives, so any folder whose lock can be had is one nobody is using (one without a
+# lock yet is a run just starting, unless it is a day old).
+for left in "$STAGE"/run-*/; do
+    [ -d "$left" ] || continue
+    if [ -e "$left.lock" ]; then
+        ( exec 3<"$left.lock"; flock -n 3 ) 2>/dev/null && rm -rf "$left"
+    elif [ -n "$(find "$left" -maxdepth 0 -mmin +1440 2>/dev/null)" ]; then
+        rm -rf "$left"
+    fi
+done
 RUN="$(mktemp -d "$STAGE/run-XXXXXX")" || fail "could not create a work folder in $STAGE"
 trap 'rm -rf "$RUN"' EXIT
+: > "$RUN/.lock"
+exec 4<"$RUN/.lock"
+command -v flock >/dev/null && flock -n 4
 
 # One shipped backup at a time. The schedule and "Back up now" are separate services, and
 # each run prunes the destination: two overlapping runs that each keep only their own
@@ -134,11 +172,12 @@ command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux)
 [ -e "$APP/logs/maintenance.lock" ] || : > "$APP/logs/maintenance.lock"
 exec 8<"$APP/logs/maintenance.lock"
 flock -s -w 1200 8 || fail "a restore was still running after 20 minutes"
+step 1
 # A restore that was cut off in the middle left a mix. Put it right before copying any of it.
 # Looked for with the lock held, and again after taking it again.
 while [ -e "$APP/logs/restore-swap.json" ]; do
     flock -u 8
-    (cd "$APP" && venv/bin/python -m core.restore_swap recover) || fail "an earlier restore was cut off in the middle and could not be put right"
+    (cd "$APP" && venv/bin/python -m core.restore finish) || fail "an earlier restore was cut off in the middle and could not be put right"
     sleep 1
     flock -s -w 1200 8 || fail "a restore was still running after 20 minutes"
 done
@@ -171,6 +210,7 @@ log "=== backup start $TS ==="
 #    not on this server either, was lost before this backup: then the backup is as whole as the
 #    server, and says so (Mike, Dec 5). Anything else still missing after three takes fails it.
 take() {
+step 2
 # 1) Consistent online snapshot via Python stdlib (safe while app is live)
 "$APP/venv/bin/python" - "$DB" "$SNAP" <<"PY" || fail "snapshot step errored"
 import sqlite3, sys
@@ -202,6 +242,7 @@ done
 if [ -L "$APP/.env" ]; then fail ".env is a link, so a backup would not hold it. Put the file itself there."; fi
 #    Built in this run's folder and moved into place whole, so a half-written archive is
 #    never offered as a restore.
+step 3
 tar -czf "$RUN/archive.tar.gz" \
     -C "$APP" .env protected media \
     -C "$RUN" "db-$TS.sqlite3" || fail "tar failed"
@@ -217,11 +258,12 @@ unsure_of() {
         echo "$line"
     done <<< "$1"
 }
-attempt=0; before=""
+attempt=0; before=""; INCOMPLETE=0
 while :; do
     attempt=$((attempt + 1))
     rm -f "$SNAP" "$RUN/archive.tar.gz"
     take
+    step 4
     tar -tzf "$RUN/archive.tar.gz" >/dev/null 2>&1 || fail "archive verify (tar -t) failed"
     missing="$(cd "$CODE" && "$APP/venv/bin/python" -m core.backup_files "$SNAP" "$RUN/archive.tar.gz" "$APP")" \
         || fail "could not check that the backup holds every file its database lists"
@@ -231,6 +273,7 @@ while :; do
         while read -r name; do
             warn "$name is listed in the database but was already missing from this server, so the backup cannot hold it either"
         done < <(printf '%s\n' "$missing" | sed 's/^gone //')
+        INCOMPLETE=1
         break
     fi
     [ "$attempt" -lt 3 ] || fail "the backup does not hold $(printf '%s\n' "$unsure" | sed 's/^[a-z]* //' | tr '\n' ' ')although the database lists it. Files kept changing while it was copied; try again."
@@ -247,6 +290,13 @@ tar -tzf "$RUN/archive.tar.gz" >/dev/null 2>&1 || fail "archive verify (tar -t) 
 # already prove the snapshot itself is sound; this proves it made it into
 # the tarball.
 tar -tzf "$RUN/archive.tar.gz" | grep -qx "db-$TS.sqlite3" || fail "archive missing DB snapshot member"
+step 5
+# Marked in its name, where anyone looking at a destination sees it, and clearing out can tell
+# without opening it. (An update's own snapshot keeps the name update.sh gave it.)
+if [ "$INCOMPLETE" = 1 ] && [ "$STAGING_ONLY" = "0" ]; then
+    ARCHIVE="${ARCHIVE%.tar.gz}-incomplete.tar.gz"
+    log "the server had already lost files this backup cannot hold, so it is marked incomplete"
+fi
 # On the disk before it has its name: after a power cut, a name is no use without the contents.
 sync "$RUN/archive.tar.gz" 2>/dev/null || sync
 mv "$RUN/archive.tar.gz" "$ARCHIVE" || fail "could not move the archive to $ARCHIVE"
@@ -268,6 +318,8 @@ fi
 # Which backups to delete: names on stdin, answers on stdout.
 #   to_prune count N JUST_MADE    all but JUST_MADE and the newest N-1 of the others
 #   to_prune age DAYS JUST_MADE   the ones taken more than DAYS days ago, never JUST_MADE
+# Whatever the number, the newest complete backup is kept too: one marked incomplete lacks files
+# that an older one may still hold (Mike, Dec 5).
 # By the moment in the name, and only names MB makes: a copy someone renamed to keep is theirs.
 # A name without an offset is from an older version and goes by this server's clock.
 to_prune(){
@@ -277,19 +329,22 @@ from datetime import datetime
 mode, value, just_made = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 found = []
 for name in sys.stdin.read().split("\n"):
-    m = re.fullmatch(r"mb-backup-(\d{8}-\d{6})([+-]\d{4})?\.tar\.gz", name)
+    m = re.fullmatch(r"mb-backup-(\d{8}-\d{6})([+-]\d{4})?(-incomplete)?\.tar\.gz", name)
     if not m or name == just_made:
         continue
     try:
         taken = datetime.strptime(m[1] + (m[2] or ""), "%Y%m%d-%H%M%S" + ("%z" if m[2] else ""))
     except ValueError:
         continue
-    found.append((taken.timestamp(), name))
+    found.append((taken.timestamp(), name, bool(m[3])))
 found.sort(reverse=True)
 if mode == "age":
-    old = [name for taken, name in found if taken < time.time() - max(value, 1) * 86400]
+    old = [name for taken, name, _ in found if taken < time.time() - max(value, 1) * 86400]
 else:
-    old = [name for taken, name in found[max(value, 1) - 1:]]
+    old = [name for taken, name, _ in found[max(value, 1) - 1:]]
+if just_made.endswith("-incomplete.tar.gz"):
+    complete = next((name for taken, name, incomplete in found if not incomplete), None)
+    old = [name for name in old if name != complete]
 print("\n".join(old))
 ' "$@"
 }
@@ -299,10 +354,12 @@ ship_and_prune(){  # $1=label $2=remote $3=mode $4=value
     [ -n "$remote" ] || fail "$label enabled but no remote configured"
     [ -x "$RCLONE_BIN" ] || fail "$label enabled but rclone not found at $RCLONE_BIN"
     [ -f "$RCLONE_CONF" ] || fail "$label enabled but $RCLONE_CONF missing"
+    step 6
     "$RCLONE_BIN" --config "$RCLONE_CONF" copy "$ARCHIVE" "$remote" \
         && log "$label ok -> $remote" || fail "$label rclone copy failed"
     # The backup is safe by now. Anything that goes wrong from here leaves extra copies, never
     # too few, so it is said and does not fail the run.
+    step 7
     if ! names="$("$RCLONE_BIN" --config "$RCLONE_CONF" lsf --files-only --include 'mb-backup-*.tar.gz' "$remote" 2>>"$LOG")" \
         || ! old="$(printf '%s\n' "$names" | to_prune "$mode" "$value" "$(basename "$ARCHIVE")")"; then
         warn "could not list the old $label backups, so none were cleared out"
@@ -333,6 +390,7 @@ fi
 DEST_DESC="$(IFS=' + '; echo "${DESTS[*]}")"
 
 # 4) All enabled destinations succeeded — the VM keeps no copy.
+step 8
 rm -f "$ARCHIVE"
 log "=== backup done; shipped to: $DEST_DESC (no local copy retained) ==="
 

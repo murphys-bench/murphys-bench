@@ -368,14 +368,6 @@ class SiteSettingsAdmin(admin.ModelAdmin):
         ('Attachments — Limits', {
             'fields': ('max_attachment_size_mb', 'blocked_extensions'),
         }),
-        ('Attachments — Storage', {
-            'fields': ('storage_backend', 'local_storage_path'),
-            'description': 'Changing the storage backend requires updating ATTACHMENT_STORAGE_BACKEND in .env and restarting.',
-        }),
-        ('S3-Compatible Storage Credentials', {
-            'fields': ('s3_bucket_name', 's3_access_key', 's3_secret_key', 's3_endpoint_url', 's3_region'),
-            'classes': ('collapse',),
-        }),
         ('Inbound Email', {
             'fields': (
                 'inbound_email_enabled', 'inbound_protocol',

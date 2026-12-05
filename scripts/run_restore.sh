@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # One-shot launched by murphys-bench-restore.path when the admin UI drops the
 # trigger file logs/restore-trigger (core/restore_ops.request_restore). It fetches
-# the chosen archive if it lives on a backup destination, runs scripts/restore.sh,
-# and writes logs/restore-status.json for the Settings → Maintenance panel to poll.
+# the chosen archive into a file of its own if it lives on a backup destination,
+# then starts the restore (scripts/restore.sh, which is core/restore.py).
 #
-# Runs as the app user under systemd, outside gunicorn's cgroup, because
-# restore.sh STOPS the service — a web request cannot stop the server running it.
-# restore.sh stays the single source of restore logic; this wrapper only fetches,
-# records status and clears the trigger.
+# Runs as the app user under systemd, outside gunicorn's cgroup, because the
+# restore STOPS the service: a web request cannot stop the server running it.
+# The restore tells the Restore panel how it ended, itself, from its own record
+# (step 9); this wrapper says only what happens before the restore begins.
 #
 # ⚠ The trigger names an archive chosen in a browser. The name is validated in
 # core/restore_ops.py before it is written, and AGAIN here, because this is the
@@ -67,7 +67,7 @@ case "$SOURCE" in
 esac
 
 # Re-validate independently of the caller. Same pattern as restore_ops.ARCHIVE_RE.
-if ! printf '%s' "$NAME" | grep -Eq '^(mb-backup|preupdate)-[0-9]{8}-[0-9]{6}([+-][0-9]{4})?\.tar\.gz$'; then
+if ! printf '%s' "$NAME" | grep -Eq '^(mb-backup|preupdate)-[0-9]{8}-[0-9]{6}([+-][0-9]{4})?(-incomplete)?\.tar\.gz$'; then
     finish failed "refused: '${NAME}' is not a backup archive name"
 fi
 
@@ -115,16 +115,16 @@ fi
 write_status running "restoring from $NAME"
 
 # RESTORE_YES skips the interactive confirmation; the UI already gated it.
-# restore.sh decides for itself whether the bundled .env is needed.
-# What restore.sh has to say to the person is in marked lines at the end of its output.
+# The restore decides for itself whether the bundled .env is needed.
 OUT="$(mktemp)"
-said() { sed -n "s/^RESTORE $1: //p" "$OUT"; }
-MB_OPERATION_FD=7 MB_OPERATION_BY=restore RESTORE_YES=1 "$APP/scripts/restore.sh" "$ARCHIVE" > "$OUT" 2>&1
+MB_OPERATION_FD=7 MB_OPERATION_BY=restore RESTORE_YES=1 "$APP/scripts/restore.sh" "$ARCHIVE" --as "$NAME" > "$OUT" 2>&1
 rc=$?
 cat "$OUT" >> "$APP/logs/restore.log"
-if [ "$rc" -eq 0 ]; then
-    finish succeeded "restored from $NAME" "$(said KEPT | tail -n 1)" "$(said NOTE | tr '\n' ' ')"
-else
-    WHY="$(said FAILED | tail -n 1)"
-    finish failed "${WHY:-The restore stopped without saying why. See logs/restore.log.}" "$(said KEPT | tail -n 1)"
+rm -f "$TRIGGER"
+# It told the panel itself. Only if it never got as far as that (it was killed while getting ready,
+# say) does the panel still say "running"; core/restore_ops.read_status then says what it can.
+if [ "$rc" -ne 0 ] && [ "$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1])).get('state',''))" "$STATUS" 2>/dev/null)" = running ]; then
+    WHY="$(sed -n 's/^RESTORE FAILED: //p' "$OUT" | tail -n 1)"
+    [ -e "$APP/logs/restore-swap.json" ] || finish failed "${WHY:-The restore stopped without saying why. See logs/restore.log.}"
 fi
+[ "$rc" -eq 0 ]

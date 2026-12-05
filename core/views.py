@@ -4628,35 +4628,14 @@ class AttachmentDownloadView(LoginRequiredMixin, View):
         attachment = get_object_or_404(Attachment, pk=pk)
         if not _can_access_attachment(request.user, attachment):
             raise Http404
-        from django.conf import settings as django_settings
-        if getattr(django_settings, 'ATTACHMENT_STORAGE_BACKEND', 'local') == 's3':
-            import boto3
-            from botocore.config import Config
-            site = SiteSettings.get()
-            client = boto3.client(
-                's3',
-                aws_access_key_id=site.s3_access_key,
-                aws_secret_access_key=site.s3_secret_key,
-                endpoint_url=site.s3_endpoint_url or None,
-                region_name=site.s3_region or None,
-                config=Config(signature_version='s3v4'),
+        try:
+            return FileResponse(
+                attachment.file.open('rb'),
+                as_attachment=True,
+                filename=attachment.original_filename,
             )
-            url = client.generate_presigned_url(
-                'get_object',
-                Params={'Bucket': site.s3_bucket_name, 'Key': attachment.file.name},
-                ExpiresIn=60,
-            )
-            from django.shortcuts import redirect as dj_redirect
-            return dj_redirect(url)
-        else:
-            try:
-                return FileResponse(
-                    attachment.file.open('rb'),
-                    as_attachment=True,
-                    filename=attachment.original_filename,
-                )
-            except FileNotFoundError:
-                raise Http404
+        except FileNotFoundError:
+            raise Http404
 
 
 class TicketLinkRemoveView(LoginRequiredMixin, View):

@@ -1,0 +1,942 @@
+"""The whole restore, and an update's undo, as one program that writes each step down before it
+takes it. The plan behind it is mb-docs/plans/backup-and-restore.md; the numbers below are its steps.
+
+    python -m core.restore run ARCHIVE [--with-env|--keep-env] [--accept-unreadable] [--as NAME]
+    python -m core.restore finish [--locked]      put right an unfinished one, if there is one
+    python -m core.restore sign-in                what the sign-in page answers
+
+     1  take the one-at-a-time lock               nothing written yet
+     2  unpack, check, bring up to date           nothing written: its own folder, MB still running
+        ───────────── nothing live has changed above this line ─────────────
+     3  about to stop MB                          the record: was MB running, which backup, where things go
+     4  stop MB, wait until nothing of MB runs    "stopping"
+     5  swap, one rename at a time                "swapping", and each rename before it is made
+     6  start MB                                  "in place, not checked"
+     7  ask for the sign-in page, decide          the decision and why: keep, or put back
+     8  (put back only) stop MB, undo, start MB   "putting back", and each rename
+     9  tell the Restore panel                    the outcome
+    10  remove the record                         only now: MB running, the panel told
+
+The record, logs/restore-swap.json, is the only memory: nothing that matters lives in a variable.
+Whoever finds it carries on from the step it names, with `finish`, which is the table in section 4
+of the plan: this program itself after anything goes wrong, or the next part of MB to start
+(core/restore_swap.py hands it over). A record is removed only once MB runs and the panel has been
+told, and never because a write failed.
+
+Standard library only, and no Django: it runs before settings are loaded, and it replaces the
+database Django would open.
+"""
+import datetime
+import errno
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+APP = Path(__file__).resolve().parent.parent
+SIDES = ('db.sqlite3-wal', 'db.sqlite3-shm', 'db.sqlite3-journal')
+NEEDED = ('db.sqlite3', 'protected', 'media')
+NAMES = (*NEEDED, '.env', 'backup-config.env', '.rclone.conf')
+# The numbered steps, for the tests that cut each one off.
+STEPS = ('1', '2', '3', '4', '5', '6', '7', '8', '9', '10')
+SYSTEMCTL = '/usr/bin/systemctl' if os.path.exists('/usr/bin/systemctl') else '/bin/systemctl'
+CUT_OFF = 'A restore was cut off in the middle, by a power cut or by being stopped outright.'
+UNDO_CUT_OFF = 'An update that was undoing itself was cut off in the middle, by a power cut or by being stopped outright.'
+
+
+class RestoreError(Exception):
+    pass
+
+
+class Interrupted(BaseException):
+    """Told to stop (Ctrl-C, systemctl stop). Goes up past everything to `run`, which finishes from the record."""
+
+
+# ── The record ────────────────────────────────────────────────────────────────
+
+def record_path(app):
+    return Path(app) / 'logs' / 'restore-swap.json'
+
+
+def read(app):
+    try:
+        return json.loads(record_path(app).read_text())
+    except FileNotFoundError:
+        return None
+
+
+_DISK_FULL = False      # set only by a test cut, to play a full disk from that step on
+
+
+def _sync_folder(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_file(path, text):
+    """On disk, whole, before this returns; or not at all, and an OSError."""
+    if _DISK_FULL:
+        raise OSError(errno.ENOSPC, 'No space left on device')
+    path = Path(path)
+    new = path.with_name(f'{path.name}.{os.getpid()}')
+    try:
+        with open(new, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(new, path)
+    except Exception:
+        try:
+            os.unlink(new)
+        except OSError:
+            pass
+        raise
+    _sync_folder(path.parent)
+
+
+def _write(app, rec):
+    _write_file(record_path(app), json.dumps(rec))
+
+
+def _remove_record(app):
+    record_path(app).unlink(missing_ok=True)
+    for left in record_path(app).parent.glob('restore-swap.json.*'):        # a write the power cut short
+        left.unlink(missing_ok=True)
+    _sync_folder(record_path(app).parent)
+
+
+def _tell(app, state, message, kept='', note=''):
+    """Step 9, for the Restore panel."""
+    _write_file(Path(app) / 'logs' / 'restore-status.json', json.dumps({
+        'state': state, 'message': message, 'kept': kept, 'note': note,
+        'at': datetime.datetime.now(datetime.timezone.utc).isoformat()}))
+
+
+def _boot():
+    try:
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    except OSError:
+        return ''
+
+
+def _owner_is_alive(rec):
+    """Whether whoever wrote this record last is still at it."""
+    pid, boot = rec.get('owner') or (0, '')
+    if not pid or boot != _boot():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def log(message):
+    print(f'{time.strftime("%F %T %z")} restore: {message}', flush=True)
+
+
+# ── What is on the disk ───────────────────────────────────────────────────────
+
+def _there(path):
+    return os.path.lexists(path)
+
+
+def whole(app, rec):
+    """Which data is in place, read from the disk and not from the step: 'live' (what was there before
+    the restore), 'restored', or None when it is a mix of the two."""
+    app, new, safe = Path(app), Path(rec['work']) / 'new', Path(rec['safe'])
+    names = rec.get('names') or []
+    cleared = not _there(rec['work'])            # step 10 clears it away just before the record goes
+    back = all((not e['old'] or (not _there(safe / e['name']) and _there(app / e['name'])))
+               and (not e['new'] or cleared or _there(new / e['name'])) for e in names)
+    if back:
+        return 'live'
+    forward = all((not e['old'] or _there(safe / e['name'])) and (not e['new'] or not _there(new / e['name']))
+                  for e in names) and all(_there(app / n) for n in NEEDED)
+    return 'restored' if forward else None
+
+
+def safe_to_run(app, rec):
+    """Whether MB may open what is there. Not a mix; and not, after an update that failed, its data
+    under the code from before it."""
+    if rec is None:
+        return True
+    try:
+        data = whole(app, rec)
+    except (KeyError, TypeError):
+        return False
+    return data == 'restored' if rec.get('kind') == 'update' else data is not None
+
+
+def attended(app, rec):
+    """Somebody alive is seeing to it, and what is there is whole: nothing to wait for. A swap needs
+    every share of the maintenance lock gone, so it waits for whoever goes on."""
+    return _owner_is_alive(rec) and safe_to_run(app, rec)
+
+
+def _stamp(app):
+    """What the database looks like on disk. Anything that writes to it changes this."""
+    db, wal = Path(app) / 'db.sqlite3', Path(app) / 'db.sqlite3-wal'
+    return [db.stat().st_size, db.stat().st_mtime_ns, wal.stat().st_size if wal.exists() else 0]
+
+
+# ── MB, the service ───────────────────────────────────────────────────────────
+
+def _service(verb):
+    """Needs root, by the rule scripts/install.sh writes. Asked without a password unless a person
+    is at the keyboard."""
+    sudo = ['sudo'] if sys.stdin.isatty() else ['sudo', '-n']
+    try:
+        return subprocess.run([*sudo, SYSTEMCTL, verb, 'murphys-bench'], capture_output=True,
+                              timeout=120).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _is_active():
+    try:
+        return subprocess.run(['systemctl', 'is-active', '--quiet', 'murphys-bench'], timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _start_mb():
+    """systemd turns down a sixth start within 10 seconds, whoever asked for them, so ask twice."""
+    if _service('start'):
+        return True
+    pause = float(os.environ.get('RESTORE_PAUSE', 11))
+    log(f'it did not start; trying once more in {pause:g} seconds')
+    time.sleep(pause)
+    return _service('start')
+
+
+def sign_in_page(app):
+    """The sign-in page as the running app serves it: '200', or whatever came back instead. Through
+    the web server first. With HTTPS forced that answers 301 before any page is made, so then straight
+    to the app, as the HTTPS proxy in front of it would ask."""
+    def ask(*args):
+        try:
+            return subprocess.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '10', *args],
+                                  capture_output=True, text=True, timeout=20).stdout.strip()[-3:] or '000'
+        except (OSError, subprocess.TimeoutExpired):
+            return '000'
+    host = ''
+    try:
+        for line in (Path(app) / '.env').read_text().splitlines():
+            if line.startswith('ALLOWED_HOSTS='):
+                host = line.partition('=')[2].split(',')[0].strip('"\' ').removeprefix('.')    # .example.com allows example.com
+                break
+    except OSError:
+        pass
+    host = ['-H', f"Host: {host if host not in ('', '*') else '127.0.0.1'}"]
+    code = ask(*host, 'http://127.0.0.1/account/login/')
+    if code == '200':
+        return code
+    try:
+        unit = subprocess.run(['systemctl', 'show', '-p', 'ExecStart', '--value', 'murphys-bench'],
+                              capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        unit = ''
+    found = re.search(r'--bind[ =]([^ ;]+)', unit)
+    bind = found[1] if found else '127.0.0.1:8001'
+    where = (['--unix-socket', bind[5:], 'http://localhost/account/login/'] if bind.startswith('unix:')
+             else [f'http://{bind}/account/login/'])
+    return ask(*host, '-H', 'X-Forwarded-Proto: https', *where)
+
+
+def _wait_for_sign_in(app):
+    code = '000'
+    for _ in range(int(os.environ.get('RESTORE_TRIES', 30))):
+        code = sign_in_page(app)
+        if code == '200':
+            break
+        time.sleep(1)
+    return code
+
+
+# ── Locks ─────────────────────────────────────────────────────────────────────
+
+def _take(fd, wait, kind=fcntl.LOCK_EX):
+    until = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, kind | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= until:
+                return False
+            time.sleep(0.1)
+
+
+def _open_lock(app, name):
+    return os.open(Path(app) / 'logs' / name, os.O_RDONLY | os.O_CREAT, 0o664)
+
+
+def holds(app, fd):
+    """Whether that open file, handed down by whoever started this, is this install's operation
+    lock, held. Locking it again succeeds only through the open file that holds it."""
+    try:
+        ours, theirs = os.stat(Path(app) / 'logs' / 'operation.lock'), os.fstat(fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return (ours.st_dev, ours.st_ino) == (theirs.st_dev, theirs.st_ino)
+
+
+def _holders(app):
+    """Other programs with the database open (a database browser, say). Linux only."""
+    found = set()
+    for fd in Path('/proc').glob('[0-9]*/fd/*'):
+        try:
+            if os.readlink(fd).startswith(f'{Path(app) / "db.sqlite3"}') and fd.parts[2] != str(os.getpid()):
+                found.add(fd.parts[2])
+        except OSError:
+            continue
+    return sorted(found, key=int)
+
+
+# ── A test cut ────────────────────────────────────────────────────────────────
+
+_REACHED = set()
+
+
+def _reached(step):
+    """For the tests and the test server only: MB_RESTORE_TEST_CUT=STEP:HOW cuts this run off when it
+    reaches that step. kill (or power): gone at once. disk: every write from here on fails. share: a program
+    takes a share of the maintenance lock and keeps it. pause: waits, for the power to be cut.
+    MB_RESTORE_TEST_STEPS=FILE lists the steps a run reaches, so that the tests cut every one."""
+    if step in _REACHED:
+        return
+    _REACHED.add(step)
+    if os.environ.get('MB_RESTORE_TEST_STEPS'):
+        with open(os.environ['MB_RESTORE_TEST_STEPS'], 'a') as f:
+            f.write(f'{step}\n')
+    cut = os.environ.get('MB_RESTORE_TEST_CUT', '')
+    at, _, how = cut.partition(':')
+    if at != step:
+        return
+    if how in ('kill', 'power'):
+        os.kill(os.getpid(), signal.SIGKILL)
+    elif how == 'disk':
+        global _DISK_FULL
+        _DISK_FULL = True
+    elif how == 'share':
+        ready = APP / 'logs' / 'test-share.ready'
+        ready.unlink(missing_ok=True)
+        holder = subprocess.Popen([sys.executable, '-c', (
+            'import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT); '
+            'fcntl.flock(fd, fcntl.LOCK_SH); open(sys.argv[2], "w").close(); time.sleep(600)'),
+            str(APP / 'logs' / 'maintenance.lock'), str(ready)], start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (APP / 'logs' / 'test-share.pid').write_text(str(holder.pid))
+        until = time.monotonic() + 2
+        while not ready.exists() and time.monotonic() < until:
+            time.sleep(0.05)
+    elif how == 'pause':
+        (APP / 'logs' / 'test-paused').write_text(step)
+        time.sleep(3600)
+
+
+# ── Steps 5 and 8: the renames ────────────────────────────────────────────────
+
+def _rename(source, target):
+    if _there(target):
+        raise RestoreError(f'{target} is in the way')
+    os.rename(source, target)
+    _sync_folder(Path(source).parent)
+    _sync_folder(Path(target).parent)
+
+
+def _plan_names(app, rec):
+    app, new, safe = Path(app), Path(rec['work']) / 'new', Path(rec['safe'])
+    for name in NEEDED:
+        if not _there(new / name):
+            raise RestoreError(f'{name} is missing from what was prepared')
+    names = [{'name': n, 'old': _there(app / n), 'new': n not in SIDES and _there(new / n)}
+             for n in (*SIDES, *NAMES)
+             # .env is replaced only when one was prepared. The schedule's files always are: none
+             # prepared means the restored settings have none.
+             if n != '.env' or _there(new / n)]
+    for entry in names:
+        if entry['old'] and _there(safe / entry['name']):
+            raise RestoreError(f"{safe / entry['name']} is in the way")
+    return names
+
+
+def _forward(app, rec):
+    """What is live goes to the safety folder, what was prepared takes its place. The database's side
+    files go first: they hold work that is not in the main file yet, and SQLite would replay them over
+    the restored one. Each rename is written down before it is made; safe to run again from wherever
+    it stopped, because the disk says which ones were made."""
+    app, new, safe = Path(app), Path(rec['work']) / 'new', Path(rec['safe'])
+    for entry in rec['names']:
+        name = entry['name']
+        if entry['old'] and not _there(safe / name):
+            _write(app, {**rec, 'renaming': f'{name} to the safety folder'})
+            _rename(app / name, safe / name)
+        if entry['new'] and _there(new / name):
+            _write(app, {**rec, 'renaming': f'{name} into place'})
+            _rename(new / name, app / name)
+    for name in NEEDED:
+        if not _there(app / name):
+            raise RestoreError(f'{name} did not get into place')
+
+
+def _back(app, rec):
+    """Every rename that was made, taken back, database before its side files: the reverse of going
+    live. Safe to run again from wherever it stopped."""
+    app, new, safe = Path(app), Path(rec['work']) / 'new', Path(rec['safe'])
+    if not _there(new / 'db.sqlite3') and rec.get('names'):
+        # The restored database has been in place, so side files beside it are its own: what was live
+        # took its side files with it first.
+        for name in SIDES:
+            (app / name).unlink(missing_ok=True)
+        _sync_folder(app)
+    for entry in sorted(rec.get('names') or [], key=lambda e: e['name'] in SIDES):
+        name = entry['name']
+        if entry['new'] and not _there(new / name) and _there(app / name):
+            _write(app, {**rec, 'renaming': f'{name} back out'})
+            _rename(app / name, new / name)
+        if entry['old'] and _there(safe / name):
+            _write(app, {**rec, 'renaming': f'{name} back in'})
+            _rename(safe / name, app / name)
+    for entry in rec.get('names') or []:
+        if entry['old'] and not _there(app / entry['name']):
+            raise RestoreError(f"{entry['name']} could not be found to put back")
+
+
+def _drop_safe(safe):
+    """The safety folder, once nothing that was live is in it."""
+    (Path(safe) / '.env.copy').unlink(missing_ok=True)
+    try:
+        os.rmdir(safe)
+    except OSError:
+        pass
+
+
+# ── The table: finishing from a record ────────────────────────────────────────
+
+class _Finish:
+    """Section 4 of the plan. `by` says who: 'restore' (this program, going on or after something went
+    wrong), 'mb' (MB itself starting: it is not running yet, so it never needs stopping, and cannot ask
+    itself for its own page), or 'job' (any other part of MB, or update.sh and install.sh)."""
+
+    def __init__(self, app, rec, by, why=''):
+        self.app, self.rec, self.by, self.why, self.jobs = Path(app), rec, by, why, None
+        self.started = False                     # by this one: MB, once asked to start, is up
+
+    # Steps written down -------------------------------------------------------------------------
+    def write(self, **changes):
+        self.rec = {k: v for k, v in {**self.rec, **changes}.items() if k != 'renaming'}
+        _write(self.app, self.rec)
+
+    def go(self):
+        try:
+            return self._go()
+        except (RestoreError, OSError):
+            # Written down as far as it got, and left for the next start. What is there may still be
+            # whole: MB is started on it if it should be running, so that it can say what is wrong (a
+            # full disk, say).
+            self.let_go_of_jobs()
+            rec = read(self.app)
+            if (rec is not None and self.by != 'mb' and self.mb_should_run(rec) and safe_to_run(self.app, rec)
+                    and not self.started):
+                _start_mb()
+            raise
+        finally:
+            self.let_go_of_jobs()
+
+    def mb_should_run(self, rec):
+        return rec['step'] not in ('about-to-stop', 'stopping') or rec.get('running_before') or rec['kind'] == 'update'
+
+    def _go(self):
+        if self.by != 'restore':
+            self.write(owner=[os.getpid(), _boot()])        # it is this one's to finish now
+        while True:
+            step, kind = self.rec['step'], self.rec['kind']
+            if step in ('about-to-stop', 'stopping'):
+                if kind == 'update':
+                    # The failed update's data is live under the old code. On to the data from before it.
+                    self.stop_mb()
+                    self.alone()
+                    Path(self.rec['safe']).mkdir(parents=True, exist_ok=True)
+                    self.swap()
+                    continue
+                self.telling(False, 'Nothing was changed.', start=self.rec.get('running_before', True))
+            elif step == 'swapping':
+                if not self.jobs:
+                    self.alone()
+                if kind == 'update':
+                    _forward(self.app, self.rec)
+                    self.decide('keep', '')
+                else:
+                    _back(self.app, self.rec)
+                    self.telling(False, 'Your data was put back as it was.', undone=True)
+            elif step == 'in-place':
+                if self.by == 'mb':
+                    return None                          # the next job asks for the page
+                self.let_go_of_jobs()
+                _reached('6')
+                self.started = _start_mb()
+                self.check(_wait_for_sign_in(self.app) if self.started else '000')
+            elif step == 'decided':
+                if self.rec['decision'] == 'keep':
+                    self.keep()
+                else:
+                    self.write(step='putting-back')
+                    _reached('8')
+            elif step == 'putting-back':
+                self.put_back()
+            elif step == 'telling':
+                return self.tell()
+            else:
+                raise RestoreError(f'the record names a step this version does not know: {step}')
+
+    # Step 4 and 8: nothing of MB running -------------------------------------------------------
+    def stop_mb(self):
+        if self.by == 'mb':
+            return True
+        log('stopping murphys-bench...')
+        if not _service('stop'):
+            raise RestoreError("Murphy's Bench could not be stopped.")
+        return True
+
+    def alone(self, wait=None):
+        """The maintenance lock to this one alone: no part of MB is running, and none can start. Then
+        nothing else may have the database open either (a database browser): it would go on using the
+        old one by that name, and closing it can delete the new one's -wal file."""
+        if self.jobs is None:
+            fd = _open_lock(self.app, 'maintenance.lock')
+            if not _take(fd, 0):
+                log('waiting for a background job to finish...')
+                if not _take(fd, float(os.environ.get('RESTORE_JOB_WAIT', 300)) if wait is None else wait):
+                    os.close(fd)
+                    raise _Busy('A backup or another background job is still running after 5 minutes. '
+                                'Try again when it has finished.')
+            self.jobs = fd
+        holders = []
+        for _ in range(6):
+            holders = _holders(self.app)
+            if not holders:
+                return
+            time.sleep(1)
+        raise _Busy(f'Another program has the database open (process {" ".join(holders)}). Close it and restore again.')
+
+    def let_go_of_jobs(self):
+        if self.jobs is not None:
+            os.close(self.jobs)
+            self.jobs = None
+
+    # Step 5 --------------------------------------------------------------------------------------
+    def swap(self):
+        names = _plan_names(self.app, self.rec)
+        # Everything that was unpacked, on the disk and not just on its way there. A rename can reach
+        # it before the contents of what it renames do, and the power going then leaves empty files.
+        os.sync()
+        self.write(step='swapping', names=names)
+        _reached('5')
+        _forward(self.app, self.rec)
+        self.rec['stamp'] = _stamp(self.app)
+        log(f'what was live is in {self.rec["safe"]}')
+        if self.rec['kind'] == 'update':
+            self.decide('keep', '')                        # an update undoing itself never goes back
+        else:
+            self.write(step='in-place')
+
+    # Step 7 --------------------------------------------------------------------------------------
+    def check(self, code):
+        self.rec['checked'] = code
+        if code == '200':
+            log('the sign-in page loads')
+            self.decide('keep', '')
+        elif not self.rec.get('loaded_before'):
+            # Nothing to go back to that worked, so it stays; but it is not said to have worked.
+            self.decide('keep', f'the sign-in page does not load (HTTP {code}). It did not load before the '
+                                'restore either, so something else is wrong')
+        elif not self.started:
+            self.decide('put-back', 'The service did not start with the restored data.')
+        else:
+            self.decide('put-back', f'The sign-in page did not load with the restored data (HTTP {code}).')
+
+    def decide(self, decision, why):
+        self.write(step='decided', decision=decision, why=why, checked=self.rec.get('checked', ''))
+        _reached('7')
+
+    def keep(self):
+        """The decision is to keep it: written down already, and never taken again."""
+        why, kind = self.rec.get('why', ''), self.rec['kind']
+        if kind == 'update':
+            code = self.rec.get('checked') or ''
+            started = True
+            if not code and self.by != 'mb':
+                self.let_go_of_jobs()
+                started = self.started = _start_mb()
+                code = _wait_for_sign_in(self.app) if started else '000'
+            if not started:
+                why = "The data from before the update is back in place, but Murphy's Bench did not start. Run: sudo systemctl start murphys-bench"
+            elif code and code != '200':
+                why = f'The data from before the update is back in place, but the sign-in page does not load (HTTP {code}).'
+            message = why or 'The data from before the update is back in place.'
+        elif not why:
+            message = f'restored from {self.rec.get("name") or Path(self.rec.get("archive", "")).name}'
+        elif why.startswith('the sign-in page does not load'):
+            message = f'The backup is in place, but {why}.'
+        else:
+            message = why
+        self.telling(True, message, failed=bool(why))
+
+    def put_back(self):
+        why = self.rec.get('why', '')
+        if not self.rec.get('renaming_back'):
+            if self.by != 'mb' and not _service('stop'):
+                return self.decide('keep', f"{why[:-1]}, and Murphy's Bench could not be stopped to put your data "
+                                           'back, so the restored data is live.')
+            self.started = False
+            try:
+                self.alone()
+            except _Busy as exc:
+                because = ('a background job was still running, so your data could not be put back. The restored '
+                           'data is live.' if 'background job' in str(exc) else
+                           f'{str(exc)[:1].lower()}{str(exc)[1:-1]}, so your data could not be put back. The restored data is live.')
+                return self.decide('keep', f'{why[:-1]}, and {because}')
+            if self.rec.get('stamp') and _stamp(self.app) != self.rec['stamp']:
+                return self.decide('keep', f'{why[:-1]}, but the restored data was already being worked on, so it '
+                                           'was kept.')
+            self.write(renaming_back=True)
+        elif not self.jobs:
+            self.alone()
+        _back(self.app, self.rec)
+        self.telling(False, f'{why} Your data was put back as it was.', undone=True)
+
+    # Step 9 and 10 -------------------------------------------------------------------------------
+    def telling(self, kept, message, failed=True, start=True, undone=False):
+        if not kept and self.by == 'restore' and self.why and message in ('Nothing was changed.',
+                                                                         'Your data was put back as it was.'):
+            message = f'{self.why} {message}'
+        if kept and failed:
+            message = f'{message} What was live before is in {self.rec["safe"]}.'
+        self.write(step='telling', kept=kept, state='failed' if failed or not kept else 'succeeded',
+                   message=message, start=start, undone=undone)
+        _reached('9')
+
+    def tell(self):
+        rec, app = self.rec, self.app
+        self.let_go_of_jobs()
+        message, state = rec['message'], rec['state']
+        if rec.get('start') and self.by != 'mb' and not self.started:
+            if not _start_mb():
+                message += f" Murphy's Bench could not be started: run sudo {SYSTEMCTL} start murphys-bench"
+                state = 'failed'
+        if self.by != 'restore':
+            message = f'{UNDO_CUT_OFF if rec["kind"] == "update" else CUT_OFF} {message}'
+        kept = rec['safe'] if rec['kept'] else ''
+        if rec['kind'] == 'restore' or self.by != 'restore':
+            _tell(app, state, message, kept, ' '.join(rec.get('notes') or []))
+        with open(app / 'logs' / 'restore.log', 'a') as f:
+            f.write(f'{time.strftime("%F %T %z")} restore: {message}\n')
+        _reached('10')
+        if rec['kept']:
+            copy = Path(rec['safe']) / '.env.copy'
+            if copy.exists() and not (Path(rec['safe']) / '.env').exists():
+                copy.rename(Path(rec['safe']) / '.env')
+        else:
+            _drop_safe(rec['safe'])
+        shutil.rmtree(rec['work'], ignore_errors=True)
+        _remove_record(app)
+        return state, message
+
+
+class _Busy(RestoreError):
+    """Something still has the data open, so it cannot be moved."""
+
+
+def finish(app, rec, by, why=''):
+    """Carry on from the step the record names, to the end. (state, message), or None when it is left
+    for the next job (MB itself, starting, cannot ask for its own sign-in page)."""
+    return _Finish(app, rec, by, why).go()
+
+
+def in_the_service():
+    """Whether this is MB itself starting, and not one of its jobs."""
+    try:
+        return 'murphys-bench.service' in Path('/proc/self/cgroup').read_text()
+    except OSError:
+        return False
+
+
+def recover_if_needed(app, locked=False, patience=120):
+    """Nothing to do, almost always. Otherwise: with no restore running, finish it; with one running,
+    wait while what is there is not whole. `locked`: the caller has the operation lock already."""
+    app, by = Path(app), 'mb' if in_the_service() else 'job'
+    until = time.monotonic() + patience
+    while True:
+        rec = read(app)
+        if rec is None or attended(app, rec):
+            return None
+        operation = None
+        if not locked:
+            operation = _open_lock(app, 'operation.lock')
+            if not _take(operation, 0):
+                os.close(operation)
+                operation = None
+        if locked or operation is not None:
+            try:
+                rec = read(app)                       # again, now that no restore can be writing it
+                return None if rec is None else finish(app, rec, by)
+            finally:
+                if operation is not None:
+                    os.close(operation)
+        if time.monotonic() >= until:
+            raise RestoreError('a restore has been replacing the data for too long')
+        time.sleep(0.1)
+
+
+# ── Steps 1 to 5: the restore itself ──────────────────────────────────────────
+
+class _Refused(Exception):
+    """Before anything live has changed."""
+
+
+def _parse(argv):
+    opts = {'archive': '', 'with_env': 'auto', 'accept_unreadable': False, 'name': ''}
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg == '--with-env':
+            opts['with_env'] = '1'
+        elif arg == '--keep-env':
+            opts['with_env'] = '0'
+        elif arg == '--accept-unreadable':
+            opts['accept_unreadable'] = True
+        elif arg == '--as' and args:
+            opts['name'] = args.pop(0)
+        elif not arg.startswith('-') and not opts['archive']:
+            opts['archive'] = arg
+        else:
+            raise _Refused(f'unknown option: {arg}')
+    if not opts['archive']:
+        raise _Refused('usage: scripts/restore.sh <backup.tar.gz> [--with-env|--keep-env] [--accept-unreadable]')
+    return opts
+
+
+def _say_failed(why, outcome=''):
+    print(f'RESTORE FAILED: {why}{" " + outcome if outcome else ""}', file=sys.stderr, flush=True)
+
+
+def _operation_lock(app):
+    """Step 1. One restore, update or install at a time. update.sh (undoing itself) and run_restore.sh
+    (the button) hold the lock already and hand over their own open file. Only that very file will do:
+    it has to be this install's lock, and locking it again has to succeed."""
+    by = os.environ.get('MB_OPERATION_BY') or 'restore'
+    if os.environ.get('MB_OPERATION_FD') == '7' and holds(app, 7):
+        log(f'going on under the lock of the {by} that started this')
+        return 7, by == 'update'
+    fd = _open_lock(app, 'operation.lock')
+    if not _take(fd, 0):
+        raise _Refused('An update, an install or another restore is running. Try again when it has finished.')
+    return fd, False
+
+
+def _prepare(app, opts, work):
+    """Step 2, in a folder of this run's own on the app's own disk, while MB runs: unpack, check,
+    bring up to this version (scripts/restore_prepare.py). Nothing live is touched."""
+    new = work / 'new'
+    new.mkdir()
+    archive = opts['archive']
+    log(f'unpacking {archive}')
+    listed = subprocess.run(['tar', '-tzf', archive], capture_output=True, text=True)
+    if listed.returncode != 0:
+        raise _Refused('The backup file is damaged or incomplete.')
+    database = next((n for n in listed.stdout.split('\n') if re.fullmatch(r'db-\d+-\d+\.sqlite3', n)), '')
+    if not database:
+        raise _Refused('There is no database in this backup file.')
+    if subprocess.run(['tar', '-xzf', archive, '-C', str(new)]).returncode != 0:
+        raise _Refused('The backup could not be unpacked. Is the disk full?')
+    os.rename(new / database, new / 'db.sqlite3')
+    # .env: automatic unless the caller forced it either way. Rebuilding on a fresh box has no live
+    # .env, so the bundled one is the only key that can open what was just restored. Rolling back on
+    # the same box is the opposite: the live .env is current, and an old one would replace working
+    # secrets. So "automatic" means the bundled .env only when there is nothing to lose.
+    with_env = opts['with_env']
+    if with_env == 'auto':
+        with_env = '1' if not (app / '.env').is_file() and (new / '.env').is_file() else '0'
+        if with_env == '1':
+            log('no live .env on this box; using the one bundled in the archive (fresh-box restore)')
+    if with_env == '1' and not (new / '.env').is_file():
+        raise _Refused('--with-env was given, but there is no .env in this backup.')
+    log('checking the backup and bringing it up to this version...')
+    ready = subprocess.run([str(app / 'venv' / 'bin' / 'python'), str(app / 'scripts' / 'restore_prepare.py'), str(work),
+                            with_env, '1' if opts['accept_unreadable'] else '0'], cwd=app)
+    if ready.returncode != 0:
+        try:
+            why = (work / 'why').read_text()
+        except OSError:
+            why = 'This backup could not be brought up to the installed version (see the log).'
+        raise _Refused(why)
+    log('the backup is ready')
+    try:
+        notes = [n for n in (work / 'notes').read_text().split('\n') if n]
+    except OSError:
+        notes = []
+    return with_env == '1', notes, Path((work / 'safe_parent').read_text().strip())
+
+
+def run(argv):
+    app = APP
+    for name in ('logs', 'backups'):
+        (app / name).mkdir(exist_ok=True)
+    told_to_stop = []
+
+    def stop(signum, frame):
+        told_to_stop.append(signum)
+        raise Interrupted()
+    try:
+        opts = _parse(argv)
+        if not Path(opts['archive']).is_file():
+            raise _Refused(f'no such tarball: {opts["archive"]}')
+        _op, from_update = _operation_lock(app)
+    except _Refused as exc:
+        _say_failed(str(exc), 'Nothing was changed.')
+        return 1
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, stop)
+    work = None
+    try:
+        # One that was cut off in the middle comes first: what is live may be a mix.
+        found = read(app)
+        if found is not None:
+            try:
+                finish(app, found, 'job')
+            except (RestoreError, OSError) as exc:
+                raise _Refused(f'An earlier restore was cut off in the middle and could not be put right ({exc}).') from exc
+        _reached('1')
+        # 2. Holding the lock, any other such folder is from a run that was killed outright.
+        for left in app.glob('.restore-*'):
+            shutil.rmtree(left, ignore_errors=True)
+        work = Path(tempfile.mkdtemp(prefix='.restore-', dir=app))
+        with_env, notes, safe_parent = _prepare(app, opts, work)
+        _reached('2')
+        if os.environ.get('RESTORE_YES') != '1':
+            print(f'\nThis will REPLACE the live database, protected/ and media/ in {app}')
+            if with_env:
+                print('and .env, with the bundled copy,')
+            print(f'with the contents of: {opts["archive"]}')
+            print('(what is live now is moved to a pre-restore folder, so this is reversible)')
+            try:
+                answer = input('Type RESTORE to proceed: ')
+            except EOFError:
+                answer = ''
+            if answer != 'RESTORE':
+                raise _Refused('Cancelled.')
+        # 3. Whether to go back if it does not come up: not when it did not load before (that may be
+        # why it is being restored), and never in an update's undo, where what is live is what failed.
+        loaded_before = not from_update and sign_in_page(app) == '200'
+        running_before = loaded_before or _is_active()
+        # This run's alone, whatever else was restored in the same second, and for its owner's eyes only.
+        safe = Path(tempfile.mkdtemp(prefix=f'pre-restore-{time.strftime("%Y%m%d-%H%M%S%z")}-', dir=safe_parent))
+        if not with_env and (app / '.env').is_file():
+            shutil.copy2(app / '.env', safe / '.env.copy')
+        rec = {'kind': 'update' if from_update else 'restore', 'step': 'about-to-stop',
+               'archive': str(Path(opts['archive']).resolve()), 'name': opts['name'] or Path(opts['archive']).name,
+               'work': str(work), 'safe': str(safe), 'running_before': running_before, 'loaded_before': loaded_before,
+               'names': [], 'notes': notes, 'owner': [os.getpid(), _boot()]}
+        try:
+            _write(app, rec)
+        except OSError as exc:
+            _drop_safe(safe)
+            raise _Refused(f'The restore could not be written down before it began ({exc.strerror}). Is the disk full?') from exc
+    except (_Refused, Interrupted, OSError) as exc:
+        why = {_Refused: str(exc), Interrupted: 'It was told to stop.'}.get(type(exc), f'It could not get ready ({exc}).')
+        _say_failed(why, 'Nothing was changed.')
+        if not from_update:
+            try:
+                _tell(app, 'failed', f'{why} Nothing was changed.')
+            except OSError:
+                pass
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
+        return 1
+    _reached('3')
+    why = ''
+    step = _Finish(app, rec, 'restore')
+    try:
+        step.write(step='stopping')
+        _reached('4')
+        step.stop_mb()
+        step.alone()
+        step.swap()
+    except Interrupted:
+        why = 'It was told to stop.'
+    except (RestoreError, OSError) as exc:
+        why = str(exc) if isinstance(exc, RestoreError) else f'{exc.strerror or exc}.'
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            why = 'The disk is full.'
+        elif isinstance(exc, RestoreError) and not isinstance(exc, _Busy) and 'stopped' not in why:
+            why = f'The restored data could not be put in place ({why}).'
+    # From here it finishes from the record, as anyone who found it would. Not stopped by being told to.
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, signal.SIG_IGN)
+    step.let_go_of_jobs()
+    rec = read(app) or rec
+    try:
+        state, message = _Finish(app, rec, 'restore', why).go()
+    except (RestoreError, OSError) as exc:
+        full = isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+        detail = '' if str(exc) == why else f' ({exc})'
+        _say_failed(why or 'It did not finish.', f"{'The disk is full, so it' if full else 'It'} could not be finished"
+                    f"{detail}, and is left written down: the next start of Murphy's Bench, or one of its background "
+                    'jobs, finishes it.')
+        return 1
+    if state == 'succeeded':
+        log('DONE.')
+        print(f'  Restored from: {opts["archive"]}')
+        print(f'  What was live: {rec["safe"]}  (delete it once you have confirmed everything is good)')
+    if Path(rec['safe']).is_dir() and any(Path(rec['safe']).iterdir()):
+        print(f'RESTORE KEPT: {rec["safe"]}')
+    for note in rec.get('notes') or []:
+        print(f'RESTORE NOTE: {note}')
+    if state != 'succeeded':
+        _say_failed(message)
+        return 1
+    return 0
+
+
+def main(argv):
+    try:
+        if argv[:1] == ['run']:
+            return run(argv[1:])
+        if argv[:1] == ['sign-in']:
+            print(sign_in_page(APP))
+            return 0
+        if argv[:1] == ['finish']:
+            rec = read(APP)
+            if rec is None:
+                return 0
+            if '--locked' in argv:
+                done = finish(APP, rec, 'job')
+            else:
+                done = recover_if_needed(APP)
+            if done:
+                print(done[1])
+            return 0
+    except (RestoreError, OSError) as exc:
+        print(f'restore: {exc}', file=sys.stderr)
+        return 1
+    print(__doc__.split('\n\n')[1], file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

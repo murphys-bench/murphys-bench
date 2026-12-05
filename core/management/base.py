@@ -20,7 +20,7 @@ RESTORE_WAIT = 15 * 60  # seconds
 
 @contextmanager
 def not_during_a_restore():
-    """Hold a shared lock that scripts/restore.sh needs to itself before it copies and
+    """Hold a shared lock that a restore (core/restore.py) needs to itself before it copies and
     replaces the database. Stopping the web app doesn't stop the timers, and one that has
     the database open across the swap writes to a file that is no longer there."""
     try:

@@ -9,6 +9,9 @@ queued/running it polls itself every 3s; terminal states stop polling.
     <div class="alert alert-info d-flex align-items-center gap-2"><span class="spinner-border spinner-border-sm"></span><span>Backup in progress: snapshotting and sending to the destination. This page updates on its own.</span></div>
     {% elif backup_status.state == 'succeeded' %}
     <div class="alert d-block alert-success">Last backup succeeded{% if backup_status.finished_at %} ({{ backup_status.finished_at|shop_time }}){% endif %}. {% if backup_status.size %}Size <strong>{{ backup_status.size }}</strong>. {% endif %}{% if backup_status.destination %}Offsite: <strong>{{ backup_status.destination }}</strong>.{% endif %}</div>
+    {% if backup_status.incomplete %}
+    <div class="alert d-block alert-warning">This backup is <strong>incomplete</strong>: the server had already lost the files named below, so it could not hold them. It is saved as <code>{{ backup_status.archive }}</code>, and the newest complete backup is kept as well.</div>
+    {% endif %}
     {% if backup_status.warnings %}
     <div class="alert d-block alert-warning">The backup worked, but:<ul class="mb-0 mt-1">{% for warning in backup_status.warnings %}<li>{{ warning }}</li>{% endfor %}</ul></div>
     {% endif %}

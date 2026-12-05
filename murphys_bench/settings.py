@@ -224,9 +224,6 @@ if EMAIL_BACKEND != 'django.core.mail.backends.console.EmailBackend':
     EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='')
     EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='')
 
-# Attachments
-ATTACHMENT_STORAGE_BACKEND = config('ATTACHMENT_STORAGE_BACKEND', default='local')
-
 # Django 5.1 removed DEFAULT_FILE_STORAGE in favour of the STORAGES dict, so both
 # keys are always restated here. In production, staticfiles uses
 # ManifestStaticFilesStorage (content-hashed filenames, e.g. app.3f9a1c.css) so
@@ -238,23 +235,15 @@ ATTACHMENT_STORAGE_BACKEND = config('ATTACHMENT_STORAGE_BACKEND', default='local
 # Estimate-options session). Local dev (DEBUG=True) keeps the plain backend —
 # `manage.py runserver` never runs collectstatic, so Manifest's hashed-name
 # lookup would 500 on `{% static %}` for anyone who hasn't run it by hand.
+# MB keeps its files on its own disk (Mike, Dec 5 2026: the S3 file-storage setting was removed;
+# backups to S3 are a separate setting), each under a name that is never used twice.
 STORAGES = {
-    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'default': {'BACKEND': 'core.storage.MediaStorage'},
     'staticfiles': {'BACKEND': (
         'django.contrib.staticfiles.storage.StaticFilesStorage' if DEBUG
         else 'django.contrib.staticfiles.storage.ManifestStaticFilesStorage'
     )},
 }
-
-if ATTACHMENT_STORAGE_BACKEND == 's3':
-    STORAGES['default'] = {'BACKEND': 'storages.backends.s3boto3.S3Boto3Storage'}
-    AWS_STORAGE_BUCKET_NAME = config('S3_BUCKET_NAME', default='')
-    AWS_ACCESS_KEY_ID = config('S3_ACCESS_KEY', default='')
-    AWS_SECRET_ACCESS_KEY = config('S3_SECRET_KEY', default='')
-    AWS_S3_ENDPOINT_URL = config('S3_ENDPOINT_URL', default='') or None
-    AWS_S3_REGION_NAME = config('S3_REGION', default='') or None
-    AWS_DEFAULT_ACL = 'private'
-    AWS_QUERYSTRING_AUTH = True
 
 # Ticket locking (collision avoidance)
 TICKET_LOCK_TIMEOUT_MINUTES = config('TICKET_LOCK_TIMEOUT_MINUTES', default=10, cast=int)
