@@ -25904,3 +25904,21 @@ def test_mb_never_runs_on_data_that_is_about_to_be_taken_back(tmp_path, monkeypa
     assert restore.safe_to_run(root, {**rec, 'step': 'putting-back'}), 'not begun: whole, and its stamp is checked'
     # An update undoing itself goes forward, so there it is the other way round.
     assert restore.safe_to_run(root, {**rec, 'kind': 'update', 'step': 'swapping'})
+
+
+def test_the_scripts_never_read_a_setting_that_may_be_unset_without_a_default():
+    """Found on the test server: under `set -u`, ${MB_BACKUP_TEST_CUT%%:*} with nothing set stopped every
+    backup on Linux's bash, and the update's snapshot with it. The Mac's older bash let it pass, so this
+    reads the scripts: a variable from the environment (MB_..., RESTORE_...) is read only with a default."""
+    bad = []
+    for script in (_repo_root() / 'scripts').glob('*.sh'):
+        text = script.read_text()
+        if not re.search(r'^set -[a-z]*u', text, re.M):
+            continue
+        for found in re.finditer(r'\$\{((?:MB|RESTORE)_[A-Z_]+)([^}]*)\}', text):
+            # Arrays (deploy/manifest.sh) and names the script sets itself are not from the environment.
+            if found[2].startswith('[') or re.search(rf'^\s*(local )?{found[1]}=', text, re.M):
+                continue
+            if not found[2].startswith((':-', ':+', '-', '+', ':?')):
+                bad.append(f'{script.name}: {found[0]}')
+    assert not bad, bad

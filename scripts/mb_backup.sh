@@ -122,8 +122,9 @@ warn(){ log "WARNING: $*"; if [ -n "${RUN:-}" ]; then printf '%s\n' "$*" >> "$RU
 # lists the steps a run reaches.
 step(){
     if [ -n "${MB_BACKUP_TEST_STEPS:-}" ]; then echo "$1" >> "$MB_BACKUP_TEST_STEPS"; fi
-    [ "${MB_BACKUP_TEST_CUT%%:*}" = "$1" ] || return 0
-    case "${MB_BACKUP_TEST_CUT#*:}" in
+    local cut="${MB_BACKUP_TEST_CUT:-}"          # unset on every real server, and this runs under set -u
+    [ "${cut%%:*}" = "$1" ] || return 0
+    case "${cut#*:}" in
         kill) kill -KILL $$ ;;
         fail) fail "step $1 could not be done (No space left on device)" ;;
     esac
