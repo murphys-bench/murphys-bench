@@ -181,22 +181,27 @@ def _obscure(binary: Path, plaintext: str) -> str:
     secret_access_key). Shell out to the vendored binary to produce it.
 
     Fails loud (raises) rather than returning '' on failure — a password was
-    supplied, so silently writing a blank one is never correct."""
+    supplied, so silently writing a blank one is never correct.
+
+    ⚠ The password goes in on stdin, and nothing rclone or Python says goes into the
+    message. As an argument it was in the process list for anyone on the server, a timeout
+    put the whole command, password included, into the text shown in Settings, and one
+    starting with a dash was taken for an option and echoed back."""
     if not plaintext:
         return ''
     try:
         out = subprocess.run(
-            [str(binary), 'obscure', plaintext],
+            [str(binary), 'obscure', '-'], input=f'{plaintext}\n',
             capture_output=True, text=True, timeout=10,
         )
-    except Exception as exc:
-        raise BackupConfigError(f'rclone obscure failed to run ({binary}): {exc}. '
-                                f'Nothing on disk was changed') from exc
+    except subprocess.TimeoutExpired:
+        raise BackupConfigError('rclone did not answer within 10 seconds. Nothing on disk was changed') from None
+    except OSError as exc:
+        raise BackupConfigError(f'rclone could not be run ({binary}: {exc.strerror}). '
+                                f'Nothing on disk was changed') from None
     if out.returncode != 0:
         raise BackupConfigError(
-            f'rclone obscure exited {out.returncode}: {out.stderr.strip() or "no error output"}. '
-            f'Nothing on disk was changed'
-        )
+            f'rclone could not store the password (exit {out.returncode}). Nothing on disk was changed')
     return out.stdout.strip()
 
 

@@ -16,15 +16,29 @@ the Unreleased entries move under that version and prod gets a single update.
 - The installer asks for the shop's time zone and sets the server's clock to it. It used to write Pacific for everyone.
 - Settings warns when the server's clock is not on the shop's time, with the command that fixes it.
 
+### Security
+
+- The onsite backup password is no longer passed to rclone as an argument, where a timeout could show it in Settings. One that starts with a dash now works.
+
 ### Fixed
 
 - Paid dates, invoiced dates, Reports, exports, mileage and days open use the shop's own day. From late afternoon Pacific they were already on tomorrow, so an evening payment could count in the wrong month.
 - A record's History, MB's log, the data export, the last backup, update and restore times, and the backup and update logs in Settings show the shop's time.
-- The admin change log and the credential and MFA records show the shop's time.
 - The restore list reads backup times by the server's clock, so they are right when it differs from the shop's time zone.
+- "Keep newest N" never deletes the backup it just made, even if the server's clock was set back.
+- Only one backup runs at a time. A scheduled backup and "Back up now" could overlap.
+- Only one restore, update or install runs at a time.
+- Restoring a backup from before an update brings its database up to the installed version first. It used to leave every page on an error.
+- Restore stops if any saved password in the backup would be unreadable with this server's encryption key. Its old check passed with any key.
+- A restore that fails at any point puts your data back and starts MB again. It counts as done only when the sign-in page loads.
+- A restore also restores the backup schedule. It kept using the old destinations, and a new server made no scheduled backups.
+- What a restore replaces is moved aside whole, so work still in SQLite's side files is kept, and background jobs wait while it runs.
+- Backup names carry the server's offset from UTC, so two can't share a name when the clocks go back, and their times stay right if the server's clock is changed.
+- Clearing out old backups never deletes a file MB didn't name.
+- Saving one Settings card no longer undoes a change someone else saved on another at the same moment.
 - A sale in the last second of the day counts in Reports. It was on no day at all.
 - Reports accepts an end date of 9999-12-31.
-- Saving one Settings card no longer undoes a change someone else saved on another at the same moment.
+- The admin change log and the credential and MFA records show the shop's time.
 
 ## v0.19.0 — 2026-11-08
 

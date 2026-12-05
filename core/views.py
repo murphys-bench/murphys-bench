@@ -8059,7 +8059,7 @@ class UpdateTriggerView(SettingsAdminMixin, View):
             return HttpResponse('Forbidden', status=403)
         from . import update_ops
         if not update_ops.request_update():
-            messages.warning(request, 'An update is already in progress.')
+            messages.warning(request, 'An update or a restore is already in progress.')
         return render(request, 'core/partials/update_status.html', _update_status_context())
 
 
@@ -8119,6 +8119,7 @@ class RestoreArchivesView(SettingsAdminMixin, View):
         archives, errors = restore_ops.list_archives(site)
         return render(request, 'core/partials/restore_archives.html',
                       {'archives': archives, 'archive_errors': errors,
+                       'old_names': any(not a['has_offset'] for a in archives),
                        **_restore_status_context()})
 
 
