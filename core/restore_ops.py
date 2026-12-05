@@ -21,20 +21,17 @@ an arbitrary path.
 from __future__ import annotations
 
 import datetime
-import fcntl
 import json
-import os
 import re
 import subprocess
 from pathlib import Path
 
 from . import backup_ops
 
-# mb_backup.sh writes mb-backup-YYYYMMDD-HHMMSS-0800.tar.gz, the server's offset from UTC
-# last (older versions left it out); update.sh writes
+# mb_backup.sh writes mb-backup-YYYYMMDD-HHMMSS.tar.gz; update.sh writes
 # preupdate-<ts>.tar.gz; restore.sh's own safety copies live in a directory, not
 # a tarball, so they are not offered here.
-ARCHIVE_RE = re.compile(r'^(mb-backup|preupdate)-(\d{8}-\d{6})([+-]\d{4})?\.tar\.gz\Z')
+ARCHIVE_RE = re.compile(r'^(mb-backup|preupdate)-\d{8}-\d{6}\.tar\.gz$')
 
 SOURCES = ('local', 'onsite', 'offsite')
 
@@ -71,24 +68,15 @@ def taken_at(name: str):
     from django.utils import timezone
 
     from .shop_time import server_timezone
-    m = ARCHIVE_RE.match(name or '')
+    m = re.search(r'(\d{8})-(\d{6})\.tar\.gz$', name or '')
     if not m:
         return None
     try:
-        if m[3]:
-            return datetime.datetime.strptime(m[2] + m[3], '%Y%m%d-%H%M%S%z')
-        naive = datetime.datetime.strptime(m[2], '%Y%m%d-%H%M%S')
+        naive = datetime.datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M%S')
     except ValueError:
         return None
-    # An older version's name: the server's clock, whatever zone the shop picked in Settings.
+    # mb_backup.sh stamps the server's clock, whatever zone the shop picked in Settings.
     return timezone.make_aware(naive, server_timezone())
-
-
-def has_offset(name: str) -> bool:
-    """Whether the name says which zone its time is in. One that doesn't reads wrong if the
-    server's clock has been changed since."""
-    m = ARCHIVE_RE.match(name or '')
-    return bool(m and m[3])
 
 
 def read_status() -> dict:
@@ -100,22 +88,6 @@ def read_status() -> dict:
 
 def is_running() -> bool:
     return read_status().get('state') == 'running' or trigger_path().exists()
-
-
-def operation_running() -> bool:
-    """Whether an update, a restore or an install is under way, by the lock their scripts hold
-    from start to finish. Not by a status file, which a crash leaves saying "running"."""
-    try:
-        fd = os.open(backup_ops._logs_dir() / 'operation.lock', os.O_RDONLY)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return False
-    except BlockingIOError:
-        return True
-    finally:
-        os.close(fd)
 
 
 def _remote_for(site, source: str) -> str:
@@ -134,7 +106,7 @@ def _list_local() -> list[dict]:
     for p in d.iterdir():
         if p.is_file() and is_valid_archive_name(p.name):
             out.append({'source': 'local', 'name': p.name, 'size': p.stat().st_size,
-                        'taken_at': taken_at(p.name), 'has_offset': has_offset(p.name)})
+                        'taken_at': taken_at(p.name)})
     return out
 
 
@@ -167,7 +139,7 @@ def _list_remote(site, source: str) -> tuple[list[dict], str]:
         name = row.get('Name') or ''
         if is_valid_archive_name(name):
             out.append({'source': source, 'name': name, 'size': row.get('Size') or 0,
-                        'taken_at': taken_at(name), 'has_offset': has_offset(name)})
+                        'taken_at': taken_at(name)})
     return out, ''
 
 
@@ -187,8 +159,8 @@ def list_archives(site) -> tuple[list[dict], list[str]]:
         archives.extend(found)
         if err:
             errors.append(err)
-    # By the moment, not the name: names from either side of a clock change don't sort.
-    archives.sort(key=lambda a: (a['taken_at'].timestamp() if a['taken_at'] else 0, a['name']), reverse=True)
+    # Names are timestamped, so a reverse name sort is newest-first.
+    archives.sort(key=lambda a: a['name'], reverse=True)
     return archives, errors
 
 
@@ -199,13 +171,10 @@ def request_restore(source: str, name: str) -> None:
         raise ValueError(f'unknown source: {source!r}')
     if not is_valid_archive_name(name):
         raise ValueError(f'not a backup archive name: {name!r}')
-    if is_running() or operation_running():
-        raise ValueError('an update or another restore is already running')
+    if is_running():
+        raise ValueError('a restore is already running')
 
     status_path().write_text(json.dumps({'state': 'requested',
                                          'source': source, 'archive': name}))
-    # Last, and all at once: its appearance is what starts the one-shot, which read an empty
-    # request when the file was created first and filled in after.
-    ready = trigger_path().with_name('restore-trigger.new')
-    ready.write_text(json.dumps({'source': source, 'archive': name}))
-    os.replace(ready, trigger_path())
+    # Written last: its appearance is what starts the one-shot.
+    trigger_path().write_text(json.dumps({'source': source, 'archive': name}))

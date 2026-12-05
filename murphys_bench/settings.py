@@ -200,10 +200,6 @@ PRIVATE_MEDIA_ROOT = BASE_DIR / 'protected'
 # is enabled, the timer itself) steals the lock and the dedup test fails spuriously.
 INBOUND_FETCH_LOCK_PATH = BASE_DIR / 'inbound_fetch.lock'
 
-# Shared by every management command and by a backup's snapshot; scripts/restore.sh takes it
-# alone. The scripts use this same path. A setting only so the tests can point it elsewhere.
-MAINTENANCE_LOCK_PATH = BASE_DIR / 'logs' / 'maintenance.lock'
-
 # Default primary key field type
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 

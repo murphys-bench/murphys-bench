@@ -17,6 +17,7 @@ when the two differ, so that nobody has to convert times to read a log.
 """
 import logging
 import os
+import re
 import time
 import zoneinfo
 from contextlib import contextmanager
@@ -162,6 +163,25 @@ def stored_time(value):
     if timezone.is_naive(stamp):
         stamp = stamp.replace(tzinfo=dt_timezone.utc)
     return date_format(timezone.localtime(stamp), 'M j, Y g:i A')
+
+
+_LOG_STAMP = re.compile(r'(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d')
+
+
+def server_log(text):
+    """The end of a script's log as the shop reads it. The shell scripts stamp their lines with
+    the server's clock; where that isn't the shop's, each stamp is moved to the shop's."""
+    if not text or clock_mismatch() is None:
+        return text
+    server = server_timezone()
+
+    def moved(match):
+        try:
+            stamp = datetime.strptime(match[0], '%Y-%m-%d %H:%M:%S').replace(tzinfo=server)
+        except ValueError:
+            return match[0]
+        return f'{timezone.localtime(stamp):%Y-%m-%d %H:%M:%S}'
+    return _LOG_STAMP.sub(moved, text)
 
 
 def local_changes(model, changes):

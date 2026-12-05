@@ -70,10 +70,6 @@ emit_status running
 "$APP/scripts/update.sh" >"$LOG" 2>&1
 rc=$?
 
-# systemd stops watching for the button, until someone resets it by hand, when the job
-# runs more than 5 times in 10 seconds. A refusal takes less than one, so stretch it.
-if [ "$SECONDS" -lt 3 ]; then sleep $((3 - SECONDS)); fi
-
 if [ "$rc" -eq 0 ]; then
     emit_status succeeded "$rc"
 else

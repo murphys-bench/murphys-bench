@@ -30,7 +30,7 @@ UpdateTriggerView. While a run is queued/running it polls itself every 3s.
         <div class="alert d-block alert-success">Last update succeeded{% if update_status.finished_at %} ({{ update_status.finished_at|shop_time }}){% endif %}. Now on <strong>{{ update_current }}</strong>.</div>
         {% endif %}
     {% elif update_status.state == 'failed' %}
-    <div class="alert d-block alert-danger">Last update <strong>failed</strong>{% if update_status.finished_at %} ({{ update_status.finished_at|shop_time }}){% endif %}{% if 'NOTHING HAS BEEN CHANGED' in update_status.log_tail %} to start. Nothing was changed.{% else %} and was automatically rolled back. The app is back on <strong>{{ update_current }}</strong>.{% endif %} See the log below.</div>
+    <div class="alert d-block alert-danger">Last update <strong>failed</strong>{% if update_status.finished_at %} ({{ update_status.finished_at|shop_time }}){% endif %} and was automatically rolled back. The app is back on <strong>{{ update_current }}</strong>. See the log below.</div>
     {% endif %}
     {% comment %}Rendered on EVERY visit while the marker exists, not only after an update. The lead-in must NOT name the problem: the marker has two independent halves (missing system services, and a web server that cannot read this install's stylesheets) and states its own case precisely, with the command that fixes it. Found on mb-test 2026-08-05.{% endcomment %}
     {% if update_incomplete %}
@@ -41,7 +41,7 @@ UpdateTriggerView. While a run is queued/running it polls itself every 3s.
     </div>
     {% endif %}
     {% if update_status.log_tail %}
-    <details class="mt-3" {% if update_status.state == 'failed' and not update_status.stale %}open{% endif %}><summary class="text-secondary small">{% if update_status.stale %}Log from an earlier update attempt{% else %}Update log (last lines){% endif %}</summary><pre class="mt-2 small" style="white-space: pre-wrap;">{{ update_status.log_tail }}</pre></details>
+    <details class="mt-3" {% if update_status.state == 'failed' and not update_status.stale %}open{% endif %}><summary class="text-secondary small">{% if update_status.stale %}Log from an earlier update attempt{% else %}Update log (last lines){% endif %}</summary><pre class="mt-2 small" style="white-space: pre-wrap;">{{ update_status.log_tail|server_log }}</pre></details>
     {% endif %}
     <div class="d-flex align-items-center gap-2 flex-wrap">
         <form method="post" action="{% url 'core:update_check' %}" hx-post="{% url 'core:update_check' %}" hx-target="#update-status" hx-swap="outerHTML">{% csrf_token %}<button type="submit" class="btn">Check for updates</button></form>

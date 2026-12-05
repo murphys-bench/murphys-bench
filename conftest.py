@@ -50,7 +50,6 @@ def _isolated_media(settings, tmp_path):
     # fetches can never overlap; that same fixed path made the dedup test fail whenever
     # ANY other process on the host held it (a second test run, or a live fetch timer).
     settings.INBOUND_FETCH_LOCK_PATH = tmp_path / 'inbound_fetch.lock'
-    settings.MAINTENANCE_LOCK_PATH = tmp_path / 'maintenance.lock'
 
 
 @pytest.fixture(autouse=True)

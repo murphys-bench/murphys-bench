@@ -167,14 +167,6 @@ if [ ! -f manage.py ]; then
     scripts/install.sh"
 fi
 
-# One install, update or restore at a time: re-running this on a live shop migrates its database.
-if command -v flock >/dev/null; then
-    mkdir -p logs
-    [ -e logs/operation.lock ] || : > logs/operation.lock
-    exec 7<logs/operation.lock
-    flock -n 7 || fail "an update or a restore is running. Nothing was changed. Try again when it has finished."
-fi
-
 # 0) Preflight.
 command -v git >/dev/null || fail "git not installed"
 if [ "$SKIP_APT" = 0 ]; then

@@ -11,7 +11,7 @@ an explicit button that names what was chosen, then the modal confirm.
 <div id="restore-archives" data-mb-restore-picker>
     {% for err in archive_errors %}<div class="alert alert-warning">{{ err }}</div>{% endfor %}
     {% if archives %}
-    {% if old_names %}<div class="form-hint mb-2">Backups marked * were made by an older version and go by the server's clock. If that clock was changed since, their times are off by the difference.</div>{% endif %}
+    <div class="form-hint mb-2">Taken comes from the backup's name and goes by the server's clock. If that clock was changed since, older backups show the wrong time by the difference.</div>
     <div class="table-responsive border rounded mb-3">
     <table class="table table-vcenter mb-0">
         <thead><tr><th></th><th>Taken</th><th>Backup</th><th>Where</th><th class="text-end">Size</th></tr></thead>
@@ -19,7 +19,7 @@ an explicit button that names what was chosen, then the modal confirm.
         {% for a in archives %}
         <tr>
             <td><input type="radio" name="archive_choice" value="{{ a.name }}" class="form-check-input" data-source="{{ a.source }}" data-label="{{ a.taken_at|date:'j M Y, H:i'|default:a.name }}" id="arc-{{ forloop.counter }}"></td>
-            <td><label for="arc-{{ forloop.counter }}" class="mb-0">{% if a.taken_at %}{{ a.taken_at|date:"j M Y, H:i" }}{% if not a.has_offset %}*{% endif %} <span class="text-secondary">({{ a.taken_at|timesince }} ago)</span>{% else %}<span class="text-secondary">unknown</span>{% endif %}</label></td>
+            <td><label for="arc-{{ forloop.counter }}" class="mb-0">{% if a.taken_at %}{{ a.taken_at|date:"j M Y, H:i" }} <span class="text-secondary">({{ a.taken_at|timesince }} ago)</span>{% else %}<span class="text-secondary">unknown</span>{% endif %}</label></td>
             <td class="font-monospace small">{{ a.name }}</td>
             <td class="text-secondary">{% if a.source == 'local' %}On this server{% elif a.source == 'onsite' %}Onsite{% else %}Offsite{% endif %}</td>
             <td class="text-end text-secondary">{{ a.size|filesizeformat }}</td>
