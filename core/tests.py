@@ -25463,7 +25463,7 @@ def test_going_back_survives_a_power_cut_too(tmp_path, monkeypatch, small_swaps)
         (root / 'db.sqlite3-wal').write_text('')
         (root / 'db.sqlite3-shm').write_text('opened by the restored one')
         rec = restore.read(root)
-        restore._write(root, {**rec, 'stamp': restore._stamp(root), 'step': 'decided', 'decision': 'put-back',
+        restore._write(root, {**rec, 'contents': restore._contents(root), 'step': 'decided', 'decision': 'put-back',
                               'why': 'The sign-in page did not load with the restored data (HTTP 500).'})
         seen = []
 
@@ -25622,20 +25622,32 @@ def test_nothing_that_came_in_through_the_door_is_running_when_the_swap_is(serve
                 process.wait()
 
 
-def test_restored_data_that_was_worked_on_is_never_taken_back(server):
-    """CodeRabbit on #128: it went live, something wrote to it, then the page check failed. Going
-    back would lose that work."""
-    (server.folder / 'answer').write_text(
-        'if [ "$(grep -c start "$MB_TEST/service")" -ge 2 ]; then\n'
-        '  "$MB_TEST/app/venv/bin/python" -c "import sqlite3; c = sqlite3.connect(\\"$MB_TEST/app/db.sqlite3\\"); '
-        'c.execute(\\"create table if not exists typed (x)\\"); c.execute(\\"insert into typed values (1)\\"); c.commit()"\n'
-        '  printf 500\nelse printf 200; fi\n')
+@pytest.mark.parametrize('when', ['while it is checked', 'after the check decided'])
+def test_only_work_done_after_the_check_keeps_the_restored_data(server, when):
+    """CodeRabbit on #128: work done in the restored data must never be taken back. Then the test server:
+    MB's own error ticket about the failing sign-in page counted as work, so a restore whose page fails
+    was never put back. Mike, Dec 5: only what is done after the check has decided counts."""
+    write = ('"$MB_TEST/app/venv/bin/python" -c "import sqlite3; c = sqlite3.connect(\\"$MB_TEST/app/db.sqlite3\\"); '
+             'c.execute(\\"create table if not exists typed (x)\\"); c.execute(\\"insert into typed values (1)\\"); c.commit()"\n')
+    if when == 'while it is checked':                # as MB's error ticket is written, while the page fails
+        (server.folder / 'answer').write_text(
+            'if [ "$(grep -c start "$MB_TEST/service")" -ge 2 ]; then\n  ' + write + '  printf 500\nelse printf 200; fi\n')
+    else:                                            # someone at work between the decision and MB stopping
+        (server.folder / 'answer').write_text('if [ "$(grep -c start "$MB_TEST/service")" -ge 2 ]; then printf 500; else printf 200; fi\n')
+        (server.stubs / 'sudo').write_text(
+            '#!/bin/bash\nverb="${@: -2:1}"\n'
+            'if [ "$verb" = stop ] && [ "$(grep -c start "$MB_TEST/service")" -ge 2 ]; then\n  ' + write + 'fi\n'
+            'echo "$verb" >> "$MB_TEST/service"\n')
     run, out = server.restore()
-    assert run.returncode != 0 and 'already being worked on, so it was kept' in out, out
-    assert _rows(server.app / 'db.sqlite3', 'SELECT count(*) FROM typed')[0][0] >= 1
-    assert server.looks(server.safe()[0]) == 'live' and server.service()[-1] == 'start'
     status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
-    assert status['state'] == 'failed' and 'already being worked on, so it was kept' in status['message'], status
+    assert server.service()[-1] == 'start' and status['state'] == 'failed', out
+    if when == 'while it is checked':
+        assert 'Your data was put back as it was' in out and server.looks() == 'live', out
+        assert server.safe() == [] and 'put back' in status['message']
+    else:
+        assert 'already being worked on, so it was kept' in out, out
+        assert _rows(server.app / 'db.sqlite3', 'SELECT count(*) FROM typed')[0][0] >= 1
+        assert server.looks(server.safe()[0]) == 'live' and 'already being worked on' in status['message']
 
 
 @pytest.mark.parametrize('case', ['stop fails', 'worked on', 'page loads late', 'never started', 'was down and still is',
@@ -25650,7 +25662,7 @@ def test_a_cut_off_restore_is_finished_honestly(server, monkeypatch, case):
 
     def service(verb):
         services.append(verb)
-        if case == 'worked on' and verb == 'start':
+        if case == 'worked on' and verb == 'stop':
             import sqlite3
             con = sqlite3.connect(server.app / 'db.sqlite3')
             con.execute('CREATE TABLE IF NOT EXISTS typed (x)')

@@ -212,10 +212,27 @@ def attended(app, rec):
     return _owner_is_alive(rec) and safe_to_run(app, rec)
 
 
-def _stamp(app):
-    """What the database looks like on disk. Anything that writes to it changes this."""
-    db, wal = Path(app) / 'db.sqlite3', Path(app) / 'db.sqlite3-wal'
-    return [db.stat().st_size, db.stat().st_mtime_ns, wal.stat().st_size if wal.exists() else 0]
+def _contents(app):
+    """What the database holds, as one fingerprint: every row of every table. Read through SQLite, so it
+    is the same whether the last work is still in the -wal file or has been folded into the main file,
+    which happens when MB stops, with or without anyone having done anything. None if it cannot be read."""
+    import hashlib
+    import sqlite3
+    try:
+        con = sqlite3.connect(f'{(Path(app) / "db.sqlite3").resolve().as_uri()}?mode=ro', uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        digest = hashlib.sha256()
+        for (table,) in con.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"):
+            digest.update(f'\0{table}\0'.encode())
+            for row in con.execute(f'SELECT * FROM "{table.replace(chr(34), chr(34) * 2)}"'):
+                digest.update(repr(row).encode())
+        return digest.hexdigest()
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
 
 
 # ── MB, the service ───────────────────────────────────────────────────────────
@@ -599,7 +616,6 @@ class _Finish:
         self.write(step='swapping', names=names)
         _reached('5')
         _forward(self.app, self.rec)
-        self.rec['stamp'] = _stamp(self.app)
         log(f'what was live is in {self.rec["safe"]}')
         if self.rec['kind'] == 'update':
             self.decide('keep', '')                        # an update undoing itself never goes back
@@ -616,10 +632,13 @@ class _Finish:
             # Nothing to go back to that worked, so it stays; but it is not said to have worked.
             self.decide('keep', f'the sign-in page does not load (HTTP {code}). It did not load before the '
                                 'restore either, so something else is wrong')
-        elif not self.started:
-            self.decide('put-back', 'The service did not start with the restored data.')
         else:
-            self.decide('put-back', f'The sign-in page did not load with the restored data (HTTP {code}).')
+            # What it holds now, as the check decides: only what is done after this counts as work. What
+            # MB wrote while it was being checked (its own error ticket about the failed page) goes back
+            # with it (Mike, Dec 5).
+            self.rec['contents'] = _contents(self.app)
+            self.decide('put-back', 'The service did not start with the restored data.' if not self.started else
+                        f'The sign-in page did not load with the restored data (HTTP {code}).')
 
     def decide(self, decision, why):
         self.write(step='decided', decision=decision, why=why, checked=self.rec.get('checked', ''))
@@ -662,7 +681,7 @@ class _Finish:
                            'data is live.' if 'background job' in str(exc) else
                            f'{str(exc)[:1].lower()}{str(exc)[1:-1]}, so your data could not be put back. The restored data is live.')
                 return self.decide('keep', f'{why[:-1]}, and {because}')
-            if self.rec.get('stamp') and _stamp(self.app) != self.rec['stamp']:
+            if _contents(self.app) != self.rec.get('contents'):
                 return self.decide('keep', f'{why[:-1]}, but the restored data was already being worked on, so it '
                                            'was kept.')
             self.write(renaming_back=True)
