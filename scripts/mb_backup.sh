@@ -74,14 +74,20 @@ ARCHIVE_SIZE=""
 emit_status(){  # $1=state
     local size="$ARCHIVE_SIZE"
     [ -z "$size" ] && [ -f "$ARCHIVE" ] && size="$(du -h "$ARCHIVE" | cut -f1)"
-    STATE="$1" SIZE="$size" DEST="$DEST_DESC" LOGFILE="$LOG" STATUS_OUT="$STATUS" WARNINGS="$WARNINGS" \
+    STATE="$1" SIZE="$size" DEST="$DEST_DESC" LOGFILE="$LOG" STATUS_OUT="$STATUS" WARNINGS_FILE="${RUN:+$RUN/warnings}" \
     "$APP/venv/bin/python" - <<'PY' 2>/dev/null || true
 import json, os
 from datetime import datetime, timezone
 state = os.environ["STATE"]
 out = {"state": state, "finished_at": datetime.now(timezone.utc).isoformat(),
        "size": os.environ.get("SIZE",""), "destination": os.environ.get("DEST",""),
-       "warnings": [w for w in os.environ.get("WARNINGS","").split("\n") if w]}
+       "warnings": []}
+# From a file: a long list in an environment variable is more than Linux lets a program start with.
+try:
+    with open(os.environ["WARNINGS_FILE"]) as f:
+        out["warnings"] = [w for w in f.read().split("\n") if w]
+except Exception:
+    pass
 try:
     with open(os.environ["LOGFILE"]) as f:
         out["log_tail"] = "".join(f.readlines()[-40:])
@@ -96,8 +102,7 @@ PY
 log(){ echo "$(date "+%F %T %z") $*" | tee -a "$LOG"; }
 fail(){ log "BACKUP FAILED: $*"; emit_status failed; hc_ping /fail; exit 1; }
 # Worth knowing although the backup worked: in the log, and in the Backups panel.
-WARNINGS=""
-warn(){ log "WARNING: $*"; WARNINGS="$WARNINGS$*"$'\n'; }
+warn(){ log "WARNING: $*"; if [ -n "${RUN:-}" ]; then printf '%s\n' "$*" >> "$RUN/warnings"; fi; }
 
 mkdir -p "$STAGE"
 
