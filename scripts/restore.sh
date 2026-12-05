@@ -103,7 +103,7 @@ finish() {
 accept() {
     ACCEPTED=1
     trap '' INT TERM HUP
-    swap end || log "could not clear logs/restore-swap.json; the next start of Murphy's Bench will"
+    swap accept || log "could not clear logs/restore-swap.json; the next start of Murphy's Bench will"
 }
 phase() { sed -n 's/.*"phase": "\([a-z]*\)".*/\1/p' "$APP/logs/restore-swap.json" 2>/dev/null; }
 trap finish EXIT

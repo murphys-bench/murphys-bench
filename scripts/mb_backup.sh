@@ -195,6 +195,8 @@ tar -tzf "$RUN/archive.tar.gz" >/dev/null 2>&1 || fail "archive verify (tar -t) 
 # already prove the snapshot itself is sound; this proves it made it into
 # the tarball.
 tar -tzf "$RUN/archive.tar.gz" | grep -qx "db-$TS.sqlite3" || fail "archive missing DB snapshot member"
+# On the disk before it has its name: after a power cut, a name is no use without the contents.
+sync "$RUN/archive.tar.gz" 2>/dev/null || sync
 mv "$RUN/archive.tar.gz" "$ARCHIVE" || fail "could not move the archive to $ARCHIVE"
 ARCHIVE_SIZE="$(du -h "$ARCHIVE" | cut -f1)"
 log "archive ok: $ARCHIVE_SIZE ($ARCHIVE)"

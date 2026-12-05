@@ -12,7 +12,8 @@ Standard library only, and no Django: it runs before settings are loaded.
     python -m core.restore_swap begin restore|update WORK SAFE    MB is about to be stopped
     python -m core.restore_swap swap                              the restored data goes live
     python -m core.restore_swap undo                              what was live comes back
-    python -m core.restore_swap end                               MB is running; forget it
+    python -m core.restore_swap accept                            the restored data stays
+    python -m core.restore_swap end                               what was live is live; forget it
     python -m core.restore_swap recover [--locked]                if there is an unfinished one
     python -m core.restore_swap holds FD                          is it the operation lock, held?
 
@@ -62,16 +63,26 @@ def _sync_folder(path):
         os.close(fd)
 
 
-def _write(app, data):
+def _write_file(path, text):
     """On disk, whole, before this returns."""
-    path = journal_path(app)
     new = path.with_name(f'{path.name}.{os.getpid()}')
     with open(new, 'w') as f:
-        json.dump(data, f)
+        f.write(text)
         f.flush()
         os.fsync(f.fileno())
     os.replace(new, path)
     _sync_folder(path.parent)
+
+
+def _write(app, data):
+    _write_file(journal_path(app), json.dumps(data))
+
+
+def _tell(app, state, message, kept=''):
+    """For the Restore panel. Before the journal goes: with neither, nobody knows what happened."""
+    _write_file(Path(app) / 'logs' / 'restore-status.json', json.dumps({
+        'state': state, 'message': message, 'kept': kept, 'note': '',
+        'at': datetime.datetime.now(datetime.timezone.utc).isoformat()}))
 
 
 def _rename(source, target):
@@ -103,6 +114,9 @@ def swap(app):
     for entry in plan['names']:
         if entry['old'] and _there(safe / entry['name']):
             raise SwapError(f"{safe / entry['name']} is in the way")
+    # Everything that was unpacked, on the disk and not just on its way there. A rename can reach
+    # it before the contents of what it renames do, and the power going then leaves empty files.
+    os.sync()
     plan['phase'] = 'swapping'
     _write(app, plan)
     _go_forward(app, plan)
@@ -163,6 +177,15 @@ def _drop_safe(safe):
         pass
 
 
+def accept(app):
+    """The restored data stays. run_restore.sh says more when it gets to; this is what is known
+    if it never does."""
+    plan = read(app)
+    if plan['kind'] == 'restore':
+        _tell(app, 'succeeded', 'restored', plan['safe'])
+    end(app)
+
+
 def end(app):
     journal_path(app).unlink(missing_ok=True)
     _sync_folder(journal_path(app).parent)
@@ -205,11 +228,9 @@ def recover(app):
     if not _start_mb():
         outcome += " Murphy's Bench could not be started: run sudo systemctl start murphys-bench"
     message = f'A restore was cut off in the middle, by a power cut or by being stopped outright. {outcome}'
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with open(app / 'logs' / 'restore.log', 'a') as f:
         f.write(f'{time.strftime("%F %T")} restore: {message}\n')
-    (app / 'logs' / 'restore-status.json').write_text(json.dumps({
-        'state': 'failed' if not kept else 'succeeded', 'message': message, 'kept': kept, 'note': '', 'at': now}))
+    _tell(app, 'succeeded' if kept else 'failed', message, kept)
     end(app)
     return message
 
@@ -293,7 +314,7 @@ def main(args):
             if message:
                 print(message)
         else:
-            {'swap': swap, 'undo': undo, 'end': end}[args[0]](app)
+            {'swap': swap, 'undo': undo, 'accept': accept, 'end': end}[args[0]](app)
     except (SwapError, OSError) as exc:
         print(f'restore: {exc}', file=sys.stderr)
         return 1

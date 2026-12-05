@@ -24712,6 +24712,51 @@ def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatc
     assert _swap_state(root) == new and tried > 100
 
 
+def test_what_was_unpacked_is_on_the_disk_before_it_goes_live(tmp_path, monkeypatch):
+    """Found by cutting the power to a real server: the files had been renamed into place and were
+    empty, because their contents had not been written yet."""
+    from core import restore_swap
+    root, order = tmp_path / 'app', []
+    _swap_folder(root)
+    real_write, real_rename = restore_swap._write, restore_swap._rename
+    monkeypatch.setattr(restore_swap.os, 'sync', lambda: order.append('sync'))
+    monkeypatch.setattr(restore_swap, '_write', lambda app, data: order.append(data['phase']) or real_write(app, data))
+    monkeypatch.setattr(restore_swap, '_rename', lambda a, b: order.append('rename') or real_rename(a, b))
+    restore_swap.begin(root, 'restore', root / 'work', root / 'backups' / 'safe')
+    restore_swap.swap(root)
+    assert [o for i, o in enumerate(order) if o != 'rename' or order[i - 1] != 'rename'] == [
+        'stopped', 'sync', 'swapping', 'rename', 'swapped']
+
+
+def test_a_restore_that_finished_is_never_reported_as_not(tmp_path, monkeypatch):
+    """The power going right after it was accepted, before the button's job said so."""
+    from unittest.mock import patch
+    from core import restore_ops, restore_swap
+    real_unlink = restore_swap.os.unlink
+    for cut in (False, True):
+        root = tmp_path / str(cut)
+        _swap_folder(root)
+        (root / 'logs' / 'restore-status.json').write_text(json.dumps({'state': 'running', 'message': 'restoring'}))
+        restore_swap.begin(root, 'restore', root / 'work', root / 'backups' / 'safe')
+        restore_swap.swap(root)
+
+        def unlink(*args, **kwargs):
+            if cut and 'restore-swap.json' in str(args[0]):
+                raise _PowerCut
+            return real_unlink(*args, **kwargs)
+        monkeypatch.setattr(restore_swap.os, 'unlink', unlink)
+        monkeypatch.setattr(restore_swap, '_start_mb', lambda: True)
+        try:
+            restore_swap.accept(root)
+        except _PowerCut:
+            assert cut
+        monkeypatch.setattr(restore_swap.os, 'unlink', real_unlink)
+        restore_swap.before_anything_opens_the_database(root)
+        with patch.object(restore_ops.backup_ops, '_logs_dir', lambda: root / 'logs'):
+            status = restore_ops.read_status()
+        assert (status['state'], status['kept']) == ('succeeded', str(root / 'backups' / 'safe'))
+
+
 def test_going_back_survives_a_power_cut_too(tmp_path, monkeypatch):
     from core import restore_swap
     root = tmp_path / 'app'
