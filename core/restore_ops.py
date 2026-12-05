@@ -100,7 +100,7 @@ def has_offset(name: str) -> bool:
     return bool(m and m[3])
 
 
-FULL = 50 * 1024 * 1024        # free bytes under which the disk is said to be full
+FULL = 50 * 1024 * 1024        # free bytes under which the disk is said to be nearly full
 
 
 def _disk_full() -> bool:
@@ -115,20 +115,31 @@ def read_status() -> dict:
         status = json.loads(status_path().read_text())
     except Exception:
         status = {}
-    record = _base_dir() / 'logs' / 'restore-swap.json'
-    if record.exists() and not operation_running():
-        # A restore that has not finished, and nobody is at it now: MB finishes it at its next start
-        # (core/restore.py). Until then this, and not what an older line says.
-        full = ' The disk is full: free some space, and it is finished then.' if _disk_full() else ''
-        return {'state': 'failed', 'kept': '', 'note': '', 'at': status.get('at', ''),
-                'message': 'A restore has not finished. Murphy\'s Bench finishes it the next time it or one of its '
-                           f'background jobs starts, within a few minutes.{full}'}
+    # The lock first: a restore that is finishing removes its record before it lets go, so a record
+    # still there once nobody holds the lock is one that was cut off (CodeRabbit on #128).
+    if not operation_running():
+        try:
+            record = json.loads((_base_dir() / 'logs' / 'restore-swap.json').read_text())
+        except FileNotFoundError:
+            record = None
+        except Exception:
+            record = {}
+        if record is not None:
+            # Not finished, and nobody is at it now: MB finishes it at its next start (core/restore.py).
+            # What the record already says, if anything, and where what was live is, if it was kept.
+            full = (' The disk has almost no free space left: free some, and it is finished then.'
+                    if _disk_full() else '')
+            known = record.get('message') or record.get('why') or ''
+            return {'state': 'failed', 'kept': record.get('safe', '') if record.get('kept') else '', 'note': '',
+                    'at': status.get('at', ''),
+                    'message': (f'{known} ' if known else '') + "This restore has not finished. Murphy's Bench "
+                               f'finishes it the next time it or one of its background jobs starts.{full}'}
     if not status:
         return {}
     if status.get('state') == 'running' and not is_running():
         # Cut off while it was still getting ready: had it begun to replace anything, its record would
         # still be there (above).
-        full = ' The disk is full.' if _disk_full() else ''
+        full = ' The disk has almost no free space left.' if _disk_full() else ''
         status.update(state='failed', kept='', note='', message='It was stopped before it finished getting ready. '
                                                                 f'Nothing was changed.{full}')
     return status

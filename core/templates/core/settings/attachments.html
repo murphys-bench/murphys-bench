@@ -1,7 +1,7 @@
 {% load mb_tabler %}
 <form method="post" class="card">
     {% csrf_token %}<input type="hidden" name="tab" value="attachments">
-    <div class="card-header"><div><h3 class="card-title">Attachments</h3><div class="card-subtitle">File uploads. Murphy's Bench keeps every file on this server's own disk, and every backup holds them.</div></div></div>
+    <div class="card-header"><div><h3 class="card-title">Attachments</h3><div class="card-subtitle">File uploads. Murphy's Bench keeps them on this server's own disk. Backups hold every file still there, and name any that are missing.</div></div></div>
     <div class="card-body">
         <div class="row g-3">
             <div class="col-md-6"><label class="form-label">Max upload size (MB)</label>{{ forms.attachments.max_attachment_size_mb|tabler_input }}</div>

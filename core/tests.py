@@ -9,6 +9,7 @@ Run with:  venv/bin/python -m pytest
 import json
 import logging
 import re
+import threading
 from datetime import datetime, tzinfo
 
 import pytest
@@ -9064,25 +9065,18 @@ def test_kb_detail_view_sanitizes_stored_script(client, admin_user):
 # the fields are genuinely encrypted going forward, not just typed that way.
 
 @pytest.mark.django_db
-def test_s3_secret_key_and_maps_key_encrypted_at_rest():
+def test_maps_key_encrypted_at_rest():
+    # (The S3 file-storage secret that was tested here went with that setting, Dec 5 2026.)
     from django.db import connection
-    settings_obj = SiteSettings.objects.create(
-        google_maps_api_key='AIzaRealLookingKey123',
-        s3_secret_key='real-s3-secret-value',
-    )
+    settings_obj = SiteSettings.objects.create(google_maps_api_key='AIzaRealLookingKey123')
     with connection.cursor() as cur:
-        cur.execute(
-            'SELECT google_maps_api_key, s3_secret_key FROM site_settings WHERE id = %s',
-            [settings_obj.pk],
-        )
-        raw_maps_key, raw_s3_secret = cur.fetchone()
+        cur.execute('SELECT google_maps_api_key FROM site_settings WHERE id = %s', [settings_obj.pk])
+        raw_maps_key, = cur.fetchone()
     # Raw bytes on disk must not be the plaintext value.
     assert raw_maps_key != 'AIzaRealLookingKey123'
-    assert raw_s3_secret != 'real-s3-secret-value'
     # But the ORM decrypts transparently.
     settings_obj.refresh_from_db()
     assert settings_obj.google_maps_api_key == 'AIzaRealLookingKey123'
-    assert settings_obj.s3_secret_key == 'real-s3-secret-value'
 
 # ── MFA setup: no dead-end Cancel link while enrollment is mandatory ────────
 
@@ -12203,12 +12197,11 @@ def test_restore_script_env_handling_is_automatic_and_safe():
     on a forgotten argument. So: adopt only when there is no live .env.
     """
     from pathlib import Path
-    sh = Path(__file__).resolve().parent.parent / 'scripts' / 'restore.sh'
-    text = sh.read_text()
-    assert 'WITH_ENV=auto' in text
-    assert '--keep-env' in text, 'no way to force keeping the live .env'
+    text = (Path(__file__).resolve().parent.parent / 'core' / 'restore.py').read_text()
+    assert "'with_env': 'auto'" in text
+    assert "'--keep-env'" in text, 'no way to force keeping the live .env'
     # The auto branch must require BOTH "no live .env" and "archive has one".
-    assert '[ ! -f "$APP/.env" ] && [ -f "$NEW/.env" ]' in text
+    assert "'1' if not (app / '.env').is_file() and (new / '.env').is_file() else '0'" in text
 
 
 def test_restore_units_are_templates_and_registered():
@@ -12251,7 +12244,7 @@ def test_run_restore_wrapper_revalidates_the_archive_name():
     from pathlib import Path
     sh = Path(__file__).resolve().parent.parent / 'scripts' / 'run_restore.sh'
     text = sh.read_text()
-    assert '^(mb-backup|preupdate)-[0-9]{8}-[0-9]{6}([+-][0-9]{4})?\\.tar\\.gz$' in text
+    assert '^(mb-backup|preupdate)-[0-9]{8}-[0-9]{6}([+-][0-9]{4})?(-incomplete)?\\.tar\\.gz$' in text
     assert 'RESTORE_YES=1' in text, 'the wrapper would hang on the interactive prompt'
 
 
@@ -23892,7 +23885,12 @@ def test_a_log_line_from_the_hour_that_comes_twice(monkeypatch, pacific, server)
 def test_the_scripts_write_the_offset_on_their_log_lines(tmp_path):
     import os
     import subprocess
-    for script in ('mb_backup', 'restore', 'update'):
+    import sys
+    # The restore is Python now: its own lines, the same way.
+    run = subprocess.run([sys.executable, '-c', 'from core.restore import log; log("hello")'], cwd=_repo_root(),
+                         capture_output=True, text=True)
+    assert re.match(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4} restore: hello', run.stdout), run.stdout + run.stderr
+    for script in ('mb_backup', 'update'):
         line = next(x for x in (_repo_root() / 'scripts' / f'{script}.sh').read_text().split('\n')
                     if re.match(r'log\(\) *\{', x))
         log = tmp_path / f'{script} log'
@@ -24418,11 +24416,15 @@ def _status(server):
         return {}
 
 
+_PANEL = threading.Lock()
+
+
 def _panel_says(server, full):
-    """What the Restore panel shows, as the web app reads it."""
+    """What the Restore panel shows, as the web app reads it. One at a time: it patches the module
+    the threads share (CodeRabbit on #128)."""
     from unittest.mock import patch
     from core import restore_ops
-    with patch.object(restore_ops.backup_ops, '_base_dir', lambda: server.app), \
+    with _PANEL, patch.object(restore_ops.backup_ops, '_base_dir', lambda: server.app), \
             patch.object(restore_ops.backup_ops, '_logs_dir', lambda: server.app / 'logs'), \
             patch.object(restore_ops, '_disk_full', lambda: full):
         return restore_ops.read_status()
@@ -24466,7 +24468,7 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
             wrong.append(f'a mix that MB would run on: {state}')
         if record is None and state not in ('live', 'restored'):
             wrong.append(f'a mix and no record of it: {state}')
-        if how == 'disk' and record is not None and 'The disk is full' not in _panel_says(one, True).get('message', ''):
+        if how == 'disk' and record is not None and 'almost no free space' not in _panel_says(one, True).get('message', ''):
             wrong.append(f'the panel does not say the disk is full: {_panel_says(one, True)}')
         if how == 'share':
             holder = one.app / 'logs' / 'test-share.pid'
@@ -24498,7 +24500,7 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
             # so in the Update panel, unless it was cut off and finished by somebody else.)
             message = status.get('message', '')
             if state == 'live':
-                if status.get('kept') or one.safe():
+                if status.get('kept') or one.safe() or status.get('state') != 'failed':
                     wrong.append(f'live, but the panel or a folder says it was kept: {status} {one.safe()}')
                 if int(step) >= 2 and not any(s in message for s in ('Nothing was changed', 'put back')):
                     wrong.append(f'live, and the panel says: {message}')
@@ -24847,7 +24849,12 @@ def test_an_update_that_undoes_itself_stays_on_the_data_from_before_it(server):
     assert 'under the lock of the update' in run.stdout
     assert run.returncode != 0 and server.looks() == 'restored', run.stdout
     assert "is back in place, but Murphy's Bench did not start. Run: sudo" in run.stderr
-    assert not (server.app / 'logs' / 'restore-swap.json').exists()
+    # Kept until MB runs (plan: the record goes only once MB runs). When it can start, the next job finishes it.
+    assert json.loads((server.app / 'logs' / 'restore-swap.json').read_text())['step'] == 'telling'
+    (server.stubs / 'sudo').write_text('#!/bin/bash\necho "${@: -2:1}" >> "$MB_TEST/service"\n')
+    server.recover()
+    assert not (server.app / 'logs' / 'restore-swap.json').exists() and server.service()[-1] == 'start'
+    assert server.looks() == 'restored'
 
 
 def test_nothing_is_put_back_under_a_running_mb(server):
@@ -25124,6 +25131,7 @@ def test_a_backup_cut_off_at_any_step_loses_nothing(server_template, tmp_path, h
     leaves it) or failing there (as a full disk makes it): no half-made backup is offered anywhere, no old
     backup has been cleared out from a place the new one was not confirmed at, and the next backup
     clears away what this one left and works."""
+    import tarfile
     from concurrent.futures import ThreadPoolExecutor
     first = server_template.copy(tmp_path / 'steps')
     _backup_place(first)
@@ -25140,10 +25148,18 @@ def test_a_backup_cut_off_at_any_step_loses_nothing(server_template, tmp_path, h
         old = sorted(p.name for p in place.iterdir())
         run = _backup(one, MB_BACKUP_TEST_CUT=f'{step}:{how}')
         wrong = []
+        if how == 'kill' and run.returncode != -9:
+            wrong.append(f'it was not cut off: {run.returncode}')
         if how == 'fail' and run.returncode == 0:
             wrong.append('a failed step said it worked')
         there = sorted(p.name for p in place.iterdir())
         new = [n for n in there if n not in old]
+        for name in new:
+            try:
+                with tarfile.open(place / name) as tar:
+                    tar.getmembers()
+            except (tarfile.TarError, EOFError) as exc:
+                wrong.append(f'{name} at the destination is not a whole archive: {exc}')
         if [n for n in there if not n.startswith('mb-backup-') or not n.endswith('.tar.gz')]:
             wrong.append(f'a half-made backup at the destination: {there}')
         if not new and there != old:
@@ -25641,7 +25657,22 @@ def test_a_cut_off_restore_is_finished_honestly(server, monkeypatch, case):
     if case == 'a job holds on':
         fcntl.flock(job, fcntl.LOCK_SH)
     try:
-        state, message = restore.recover_if_needed(server.app)
+        if case == 'never started':
+            # CodeRabbit on #128: the record went although MB was not running. It stays, the panel says
+            # why, and the next start that works finishes it.
+            with pytest.raises(restore.RestoreError):
+                restore.recover_if_needed(server.app)
+            rec = restore.read(server.app)
+            status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
+            assert rec['step'] == 'telling' and status['state'] == 'failed'
+            assert 'could not be started' in status['message'] and 'not finished' in status['message']
+            restore._write(server.app, {**rec, 'owner': [_a_dead_pid(), restore._boot()]})     # that job has ended
+            case_starts = services.count('start')
+            monkeypatch.setattr(restore, '_service', lambda verb: services.append(verb) or True)
+            state, message = restore.recover_if_needed(server.app)
+            assert services.count('start') == case_starts + 1
+        else:
+            state, message = restore.recover_if_needed(server.app)
     finally:
         job.close()
     status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
@@ -25652,7 +25683,7 @@ def test_a_cut_off_restore_is_finished_honestly(server, monkeypatch, case):
         return
     assert state == 'failed' and 'cut off in the middle' in message, message
     assert {'stop fails': 'could not be stopped', 'worked on': 'already being worked on',
-            'never started': 'could not be started', 'was down and still is': 'did not load before',
+            'never started': 'did not load before', 'was down and still is': 'did not load before',
             'a job holds on': 'a background job was still running'}[case] in message
     if case == 'worked on':
         assert 'typed' in {r[0] for r in _rows(server.app / 'db.sqlite3', 'SELECT name FROM sqlite_master')}
@@ -25817,3 +25848,57 @@ def test_a_restore_cut_off_before_mb_stopped_is_finished_without_waiting_for_mb(
     assert time.monotonic() - began < 10, 'it waited for MB to let go'
     assert state == 'failed' and 'Nothing was changed' in message and restore.read(server.app) is None
     assert server.looks() == 'live' and server.service()[-1] == 'start' and server.safe() == []
+
+
+def test_a_long_run_of_dots_still_fits_with_its_random_part():
+    """CodeRabbit on #128: every dotted part was kept as the extension, and a long one left no room."""
+    from core.models import Attachment
+    storage = Attachment._meta.get_field('file').storage
+    name = storage.get_available_name('attachments/core/client/1/q.' + '.'.join(['part'] * 20) + '.pdf', max_length=100)
+    assert len(name) <= 100 and re.search(r'-[a-z0-9]{8}\.pdf$', name), name
+
+
+def test_a_backup_never_clears_away_a_work_folder_another_run_is_still_making(server):
+    """CodeRabbit on #128: a folder whose lock file was made but not yet locked looked abandoned. Making
+    a folder and locking it, and sweeping, are one at a time."""
+    import fcntl
+    import subprocess
+    import time
+    stage = server.app / 'backups'
+    making = stage / 'run-making'
+    making.mkdir()
+    (making / '.lock').write_text('')                 # made, not locked yet
+    abandoned = stage / 'run-abandoned'
+    abandoned.mkdir()
+    (abandoned / '.lock').write_text('')
+    runs = open(server.app / 'logs' / 'backup-runs.lock', 'a')
+    fcntl.flock(runs, fcntl.LOCK_EX)                  # the run that is making `making`
+    run = subprocess.Popen(['bash', str(server.app / 'scripts' / 'mb_backup.sh'), '--staging-only',
+                            str(server.folder / 'out.tar.gz')], cwd=server.app, env=server.env(),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        time.sleep(2)
+        assert making.exists() and abandoned.exists() and run.poll() is None, 'it swept without waiting'
+    finally:
+        runs.close()
+    assert run.wait(timeout=180) == 0, run.stdout.read()
+    assert not abandoned.exists() and not making.exists() and (server.folder / 'out.tar.gz').exists()
+
+
+def test_mb_never_runs_on_data_that_is_about_to_be_taken_back(tmp_path, monkeypatch):
+    """CodeRabbit on #128: a swap that had finished its renames but not written `in-place`, or a put
+    back written down but not begun, looked whole, so MB could run on it; whatever was done there was
+    then taken back with it."""
+    from core import restore
+    root = tmp_path / 'app'
+    _swap_folder(root)
+    monkeypatch.setattr(restore.os, 'sync', lambda: None)
+    rec = _swap_record(root, 'restore')
+    restore._Finish(root, rec, 'restore').swap()
+    rec = restore.read(root)
+    assert restore.whole(root, rec) == 'restored' and restore.safe_to_run(root, rec)
+    for committed in ({'step': 'swapping'}, {'step': 'putting-back', 'renaming_back': True}):
+        assert not restore.safe_to_run(root, {**rec, **committed}), committed
+    assert restore.safe_to_run(root, {**rec, 'step': 'putting-back'}), 'not begun: whole, and its stamp is checked'
+    # An update undoing itself goes forward, so there it is the other way round.
+    assert restore.safe_to_run(root, {**rec, 'kind': 'update', 'step': 'swapping'})

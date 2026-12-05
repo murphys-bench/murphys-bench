@@ -7,6 +7,10 @@ People still see and download the name it was uploaded as (Attachment.original_f
 saved before this keep the names they have; a new one never takes one of them, because new names
 always carry the random part, and a name that is taken is never handed out.
 
+How sure "never" is: a name in use is never given out. One that was used and deleted could come back
+only if a file of the same name is saved to the same folder (each record has its own) and the same 8
+random letters and digits come up: about one chance in 2.8 trillion each time.
+
 Django's own storage adds a random part only when the plain name is taken, which is exactly the
 case that went wrong: the old file had just been deleted, so the name was free again.
 """
@@ -32,6 +36,10 @@ class NeverReusedNames:
         validate_file_name(file_name)
         ext = ''.join(pathlib.PurePath(file_name).suffixes)
         root = file_name.removesuffix(ext)
+        if max_length and len(os.path.join(folder, f'x-{"x" * RANDOM_PART}{ext}')) > max_length:
+            # A long run of dots (report.2026.12.final.pdf): keep only the last one (CodeRabbit on #128).
+            ext = pathlib.PurePath(file_name).suffix
+            root = file_name.removesuffix(ext)
         for _ in range(100):
             part = ''.join(secrets.choice(_ALPHABET) for _ in range(RANDOM_PART))
             kept = root

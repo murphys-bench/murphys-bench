@@ -134,12 +134,18 @@ mkdir -p "$STAGE"
 # This run's own folder. An update's snapshot and a shipped backup can start in the same
 # second, and sharing one file name, each deleted the other's.
 # A run that was cut off left its folder, half-made archive and all. Each run holds a lock in its own
-# folder while it lives, so any folder whose lock can be had is one nobody is using (one without a
-# lock yet is a run just starting, unless it is a day old).
+# folder while it lives, so any folder whose lock can be had is one nobody is using. Sweeping, and
+# making a folder and taking its lock, are done one at a time (logs/backup-runs.lock), so a sweep never
+# finds a folder whose run has not taken its lock yet (CodeRabbit on #128). Without flock, only a
+# folder a day old goes.
+command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux)"
+[ -e "$APP/logs/backup-runs.lock" ] || : > "$APP/logs/backup-runs.lock"
+exec 5<"$APP/logs/backup-runs.lock"
+flock -w 60 5 || fail "another backup was making its work folder for a whole minute"
 for left in "$STAGE"/run-*/; do
     [ -d "$left" ] || continue
     if [ -e "$left.lock" ]; then
-        ( exec 3<"$left.lock"; flock -n 3 ) 2>/dev/null && rm -rf "$left"
+        ( exec 3<"$left.lock"; flock -n 3 && rm -rf "$left" ) 2>/dev/null || true
     elif [ -n "$(find "$left" -maxdepth 0 -mmin +1440 2>/dev/null)" ]; then
         rm -rf "$left"
     fi
@@ -148,7 +154,9 @@ RUN="$(mktemp -d "$STAGE/run-XXXXXX")" || fail "could not create a work folder i
 trap 'rm -rf "$RUN"' EXIT
 : > "$RUN/.lock"
 exec 4<"$RUN/.lock"
-command -v flock >/dev/null && flock -n 4
+flock -n 4 || fail "could not lock this run's own work folder"
+flock -u 5
+exec 5<&-
 
 # One shipped backup at a time. The schedule and "Back up now" are separate services, and
 # each run prunes the destination: two overlapping runs that each keep only their own

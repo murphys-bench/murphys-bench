@@ -129,10 +129,23 @@ def _boot():
         return ''
 
 
+def _started_at(pid):
+    """When that process started, in clock ticks since boot (Linux), so that a process id used again
+    by another process is not taken for the one that wrote the record."""
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()[19]
+    except (OSError, IndexError):
+        return ''
+
+
+def _owner():
+    return [os.getpid(), _boot(), _started_at(os.getpid())]
+
+
 def _owner_is_alive(rec):
     """Whether whoever wrote this record last is still at it."""
-    pid, boot = rec.get('owner') or (0, '')
-    if not pid or boot != _boot():
+    pid, boot, *started = rec.get('owner') or (0, '')
+    if not pid or boot != _boot() or (started and started[0] != _started_at(pid)):
         return False
     try:
         os.kill(pid, 0)
@@ -169,15 +182,21 @@ def whole(app, rec):
 
 
 def safe_to_run(app, rec):
-    """Whether MB may open what is there. Not a mix; and not, after an update that failed, its data
-    under the code from before it."""
+    """Whether MB may open what is there. Not a mix; not data that is about to be taken back; and not,
+    after an update that failed, its data under the code from before it."""
     if rec is None:
         return True
     try:
         data = whole(app, rec)
     except (KeyError, TypeError):
         return False
-    return data == 'restored' if rec.get('kind') == 'update' else data is not None
+    if rec.get('kind') == 'update':
+        return data == 'restored'
+    if rec.get('step') == 'swapping' or rec.get('renaming_back'):
+        # Committed to going back: whatever was done on the restored data meanwhile would be taken
+        # back with it, so MB may run only once it is back (CodeRabbit on #128).
+        return data == 'live'
+    return data is not None
 
 
 def attended(app, rec):
@@ -463,7 +482,7 @@ class _Finish:
 
     def _go(self):
         if self.by != 'restore':
-            self.write(owner=[os.getpid(), _boot()])        # it is this one's to finish now
+            self.write(owner=_owner())        # it is this one's to finish now
         while True:
             step, kind = self.rec['step'], self.rec['kind']
             if step in ('about-to-stop', 'stopping'):
@@ -635,10 +654,13 @@ class _Finish:
         rec, app = self.rec, self.app
         self.let_go_of_jobs()
         message, state = rec['message'], rec['state']
-        if rec.get('start') and self.by != 'mb' and not self.started:
-            if not _start_mb():
-                message += f" Murphy's Bench could not be started: run sudo {SYSTEMCTL} start murphys-bench"
-                state = 'failed'
+        if rec.get('start') and self.by != 'mb' and not self.started and not _start_mb():
+            # Said, and kept: the record goes only once MB runs. The next start finishes it.
+            message += (f" Murphy's Bench could not be started: run sudo {SYSTEMCTL} start murphys-bench. Until it "
+                        'runs, this restore is not finished.')
+            if rec['kind'] == 'restore' or self.by != 'restore':
+                _tell(app, 'failed', message, rec['safe'] if rec['kept'] else '', ' '.join(rec.get('notes') or []))
+            raise RestoreError("Murphy's Bench could not be started")
         if self.by != 'restore':
             message = f'{UNDO_CUT_OFF if rec["kind"] == "update" else CUT_OFF} {message}'
         kept = rec['safe'] if rec['kept'] else ''
@@ -851,10 +873,18 @@ def run(argv):
         rec = {'kind': 'update' if from_update else 'restore', 'step': 'about-to-stop',
                'archive': str(Path(opts['archive']).resolve()), 'name': opts['name'] or Path(opts['archive']).name,
                'work': str(work), 'safe': str(safe), 'running_before': running_before, 'loaded_before': loaded_before,
-               'names': [], 'notes': notes, 'owner': [os.getpid(), _boot()]}
+               'names': [], 'notes': notes, 'owner': _owner()}
         try:
             _write(app, rec)
         except OSError as exc:
+            # The record may be there even so: the write can fail after it is in place (syncing its
+            # folder). Nothing has moved yet and this run holds the lock, so it goes, and so does what
+            # it names; if it cannot go, both stay for the next start, which finds nothing changed.
+            try:
+                _remove_record(app)
+            except OSError:
+                work = None
+                raise _Refused(f'The restore could not be written down before it began ({exc.strerror}).') from exc
             _drop_safe(safe)
             raise _Refused(f'The restore could not be written down before it began ({exc.strerror}). Is the disk full?') from exc
     except (_Refused, Interrupted, OSError) as exc:
@@ -894,6 +924,11 @@ def run(argv):
         state, message = _Finish(app, rec, 'restore', why).go()
     except (RestoreError, OSError) as exc:
         full = isinstance(exc, OSError) and exc.errno == errno.ENOSPC
+        try:
+            known = (read(app) or {}).get('message', '')     # what it had come to, if it got that far
+        except (OSError, ValueError):
+            known = ''
+        why = why or known
         detail = '' if str(exc) == why else f' ({exc})'
         _say_failed(why or 'It did not finish.', f"{'The disk is full, so it' if full else 'It'} could not be finished"
                     f"{detail}, and is left written down: the next start of Murphy's Bench, or one of its background "

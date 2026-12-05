@@ -75,7 +75,10 @@ def before_anything_opens_the_database(app):
     try:
         held_share(app)
     except Exception as exc:
-        rec = read(app) or {}
+        try:
+            rec = read(app) or {}
+        except Exception:
+            rec = {}
         where = (f" What was live is in {rec.get('safe')}, and what was being restored in {rec.get('work')}. "
                  'Nothing in either has been deleted.') if rec else ''
         raise SystemExit(f"Murphy's Bench is not starting: a restore was cut off in the middle and could not be "
