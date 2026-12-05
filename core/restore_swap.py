@@ -319,7 +319,7 @@ def recover(app, jobs=None):
     app, plan = Path(app), read(app)
     if plan is None:
         return None
-    started, failed = False, ''
+    started, failed, own_jobs = False, '', False
     if plan['phase'] == 'swapping' and plan['kind'] == 'update':
         # An update was undoing itself. What is live is what failed, so go on to the data from
         # before it, which goes with the code that is already back.
@@ -327,29 +327,41 @@ def recover(app, jobs=None):
     elif plan['phase'] == 'swapping':
         undo(app)
     elif plan['phase'] == 'swapped' and plan['kind'] == 'restore' and plan.get('was_up'):
-        # Finish it the way the restore would have: start MB and ask for the page. MB has to come
-        # through the door to answer, so let go of the lock while it does, and take it back alone
-        # before going back on anything.
+        # Finish it the way the restore would have: start MB and ask for the page. The data is whole,
+        # and MB, which may be running already (it starts at boot), holds its share of the lock, so
+        # this is done without the lock. It is taken alone only to go back on anything, once MB is
+        # stopped.
         plan['owner'] = [os.getpid(), _boot()]
         _write(app, plan)
-        if jobs is not None:
-            fcntl.flock(jobs, fcntl.LOCK_UN)
         started = _start_mb()
         if not _wait_for_sign_in(app):
-            if not _service('stop'):
-                failed = "the sign-in page does not load, and Murphy's Bench could not be stopped to put your data back"
-            elif jobs is not None and not _take(jobs, 300):
-                failed = 'the sign-in page does not load, and a background job did not finish in time to put your data back'
-            else:
-                try:
-                    undo(app)
-                except InUse:
-                    failed = 'the sign-in page does not load, and the restored data was already being worked on, so it was kept'
-                started = False
+            own_jobs = jobs is None
+            if own_jobs:
+                jobs = _lock(app, 'maintenance.lock', 0)
+            try:
+                if not _service('stop'):
+                    failed = "the sign-in page does not load, and Murphy's Bench could not be stopped to put your data back"
+                elif not _take(jobs, 300):
+                    failed = 'the sign-in page does not load, and a background job did not finish in time to put your data back'
+                else:
+                    try:
+                        undo(app)
+                    except InUse:
+                        failed = 'the sign-in page does not load, and the restored data was already being worked on, so it was kept'
+                    started = False
+            except BaseException:
+                if own_jobs:
+                    os.close(jobs)
+                raise
+    if jobs is not None and own_jobs:
+        os.close(jobs)
     plan = read(app)
     kept = plan['phase'] in ('swapped', 'accepted')
     if not started:
         started = _start_mb()
+        if started and kept and not failed and not plan.get('was_up') and not _wait_for_sign_in(app):
+            # Nothing to go back to that worked, so it stays; but it is not said to have worked.
+            failed = 'the sign-in page does not load. It did not before the restore either, so nothing was taken back'
     if failed:
         outcome = f'The restored data is in place, but {failed}. What was live before is in {plan["safe"]}.'
     elif kept:
@@ -396,9 +408,10 @@ def _take(fd, wait, kind=fcntl.LOCK_EX):
 
 
 def _lock(app, name, wait):
-    """The open file holding logs/<name> alone, or None if it stayed taken."""
+    """The open file holding logs/<name> alone, or None if it stayed taken. With `wait` 0, the open
+    file either way, not holding it yet when somebody else does."""
     fd = os.open(Path(app) / 'logs' / name, os.O_RDONLY | os.O_CREAT, 0o664)
-    if _take(fd, wait):
+    if _take(fd, wait) or wait == 0 and name == 'maintenance.lock':
         return fd
     os.close(fd)
     return None
@@ -416,7 +429,9 @@ def _let_go(app):
 def recover_if_needed(app, locked=False, patience=120):
     """Nothing to do, almost always. Otherwise: with no restore running, put it right; with one
     running, wait out the moment in which its data is mixed. `locked`: the caller has the
-    operation lock already. This process's own share is let go meanwhile."""
+    operation lock already. This process's own share is let go meanwhile: holding it while waiting
+    would keep whoever puts it right from ever having the lock alone."""
+    _let_go(app)
     until = time.monotonic() + patience
     while True:
         plan = read(app)
@@ -426,15 +441,18 @@ def recover_if_needed(app, locked=False, patience=120):
             return None                          # whole, and being finished by someone
         operation = None if locked else _lock(app, 'operation.lock', 0)
         if locked or operation is not None:
-            _let_go(app)
-            # Jobs that were already waiting when it was cut off are let go at the same moment.
-            jobs = _lock(app, 'maintenance.lock', patience)
-            if jobs is None:
-                raise SwapError('a background job did not finish')
+            if plan['phase'] in ('swapped', 'accepted'):
+                jobs = None                      # whole: MB may be running on it, with its share
+            else:
+                # Jobs that were already waiting when it was cut off are let go at the same moment.
+                jobs = _lock(app, 'maintenance.lock', patience)
+                if jobs is None:
+                    raise SwapError('a background job did not finish')
             try:
                 return recover(app, jobs)
             finally:
-                os.close(jobs)
+                if jobs is not None:
+                    os.close(jobs)
                 if operation is not None:
                     os.close(operation)
         if time.monotonic() >= until:
