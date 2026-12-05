@@ -131,6 +131,15 @@ def _owner_is_alive(plan):
     return True
 
 
+def _attended(plan):
+    """Whole, and somebody is seeing to it, so there is nothing to wait for: in place and being
+    finished, or not begun yet (`stopped`: nothing has moved, and the swap waits for this
+    process's share)."""
+    if plan['phase'] in ('swapped', 'accepted'):
+        return in_the_service() or _owner_is_alive(plan)
+    return plan['phase'] == 'stopped' and _owner_is_alive(plan)
+
+
 def in_the_service():
     """Whether this is MB itself starting, and not one of its jobs."""
     try:
@@ -243,11 +252,16 @@ def accept(app, failed=''):
         if failed:
             plan['failed'] = failed
         _write(app, plan)
-        if plan['kind'] == 'restore':
+    except OSError:
+        end(app)                                 # a full disk: removing the record still works
+        return
+    if plan['kind'] == 'restore':
+        try:
             _tell(app, 'failed' if failed else 'succeeded',
                   f'The restored data is in place, but {failed}.' if failed else 'restored', plan['safe'])
-    except OSError:
-        pass                                     # a full disk: removing the record still works
+        except OSError:
+            # Kept, saying it stays and what went wrong: the next part of MB to start tells the panel.
+            raise SwapError('the Restore panel could not be told; it will be when Murphy\'s Bench next starts')
     end(app)
 
 
@@ -453,12 +467,16 @@ def recover_if_needed(app, locked=False, patience=120):
     until = time.monotonic() + patience
     while True:
         plan = read(app)
-        if plan is None:
+        if plan is None or _attended(plan):
             return None
-        if plan['phase'] in ('swapped', 'accepted') and (in_the_service() or _owner_is_alive(plan)):
-            return None                          # whole, and being finished by someone
         operation = None if locked else _lock(app, 'operation.lock', 0)
         if locked or operation is not None:
+            # Again, now that no restore can be writing it: what it says decides the lock.
+            plan = read(app)
+            if plan is None:
+                if operation is not None:
+                    os.close(operation)
+                return None
             if plan['phase'] in ('swapped', 'accepted'):
                 jobs = None                      # whole: MB may be running on it, with its share
             else:
@@ -492,9 +510,7 @@ def held_share(app, patience=1800):
                 raise SwapError('a restore has had the data to itself for too long')
             _SHARES[key] = fd
         plan = read(app)                         # once: a restore finishing can remove it meanwhile
-        if plan is None:
-            return
-        if plan['phase'] in ('swapped', 'accepted') and (in_the_service() or _owner_is_alive(plan)):
+        if plan is None or _attended(plan):
             return
         recover_if_needed(app)
 

@@ -78,13 +78,14 @@ finish() {
             # It may have the restored database open. Moving that away under it loses work.
             outcome="Murphy's Bench could not be stopped to put your data back, so the restored data is live."
             BEGUN=0; STOPPED=0
-            swap end
+            # Written down with why, before the record goes: cut off after this, it is still known.
+            accept "Murphy's Bench could not be stopped to put your data back"
             echo "RESTORE KEPT: $SAFE"
         elif [ "$BEGUN" = 1 ] && [ "$JOBS" = 2 ] && ! flock -w "${RESTORE_JOB_WAIT:-300}" 8; then
             # A job came in while MB was being checked, and is still at it.
             outcome="A background job was still running, so your data could not be put back. The restored data is live."
             BEGUN=0; STOPPED=0
-            swap end
+            accept "a background job was still running, so your data could not be put back"
             start_mb || outcome="$outcome Murphy's Bench could not be started: run sudo $SYSTEMCTL start murphys-bench"
             echo "RESTORE KEPT: $SAFE"
         elif [ "$BEGUN" = 1 ]; then
@@ -93,7 +94,7 @@ finish() {
                 if grep -q "used since it went in" "$WORK/undo"; then
                     outcome="The restored data was already being worked on, so it was kept. What was live before is in $SAFE."
                     STOPPED=0
-                    swap end
+                    accept "it was already being worked on, so it was kept"
                     start_mb || outcome="$outcome Murphy's Bench could not be started: run sudo $SYSTEMCTL start murphys-bench"
                     echo "RESTORE KEPT: $SAFE"
                 else

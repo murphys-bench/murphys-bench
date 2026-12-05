@@ -162,8 +162,9 @@ log "=== backup start $TS ==="
 # 1) and 2) The database, then the files. take() does both; the check after it is why it is a
 #    function: a file deleted between the two is still listed by the copied database and is not in
 #    the archive, and restoring that brings back a record whose file is gone (outside review of
-#    #128). Then it is taken again. A file that is still missing, and is not on this server either,
-#    was lost before this backup: the backup is as whole as the server, and says so.
+#    #128). Then it is taken again. Only a file missing the same way from two takes running, and
+#    not on this server either, was lost before this backup: then the backup is as whole as the
+#    server, and says so (Mike, Dec 5). Anything else still missing after three takes fails it.
 take() {
 # 1) Consistent online snapshot via Python stdlib (safe while app is live)
 "$APP/venv/bin/python" - "$DB" "$SNAP" <<"PY" || fail "snapshot step errored"
@@ -200,25 +201,34 @@ tar -czf "$RUN/archive.tar.gz" \
     -C "$APP" .env protected media \
     -C "$RUN" "db-$TS.sqlite3" || fail "tar failed"
 }
-attempt=0
+# What is missing, less what was lost before: gone now, and gone the same way last time.
+unsure_of() {
+    local line
+    while read -r line; do
+        [ -n "$line" ] || continue
+        if [ "${line#gone }" != "$line" ] && printf '%s\n' "$2" | grep -qxF -- "$line"; then continue; fi
+        echo "$line"
+    done <<< "$1"
+}
+attempt=0; before=""
 while :; do
     attempt=$((attempt + 1))
     rm -f "$SNAP" "$RUN/archive.tar.gz"
     take
-    tar -tzf "$RUN/archive.tar.gz" > "$RUN/list" 2>/dev/null || fail "archive verify (tar -t) failed"
-    missing="$(cd "$CODE" && "$APP/venv/bin/python" -m core.backup_files "$SNAP" "$RUN/list" "$APP")" \
+    tar -tzf "$RUN/archive.tar.gz" >/dev/null 2>&1 || fail "archive verify (tar -t) failed"
+    missing="$(cd "$CODE" && "$APP/venv/bin/python" -m core.backup_files "$SNAP" "$RUN/archive.tar.gz" "$APP")" \
         || fail "could not check that the backup holds every file its database lists"
     [ -n "$missing" ] || break
-    if [ "$attempt" -lt 2 ]; then
-        log "files changed while they were being copied; taking it again"
-        continue
+    unsure="$(unsure_of "$missing" "$before")"
+    if [ -z "$unsure" ]; then
+        while read -r name; do
+            warn "$name is listed in the database but was already missing from this server, so the backup cannot hold it either"
+        done < <(printf '%s\n' "$missing" | sed 's/^gone //')
+        break
     fi
-    here="$(printf '%s\n' "$missing" | sed -n 's/^here //p')"
-    [ -z "$here" ] || fail "the backup does not hold $(printf '%s' "$here" | tr '\n' ' ')although the database lists it and it is on this server"
-    while read -r name; do
-        warn "$name is listed in the database but was already missing from this server, so the backup cannot hold it either"
-    done < <(printf '%s\n' "$missing" | sed -n 's/^gone //p')
-    break
+    [ "$attempt" -lt 3 ] || fail "the backup does not hold $(printf '%s\n' "$unsure" | sed 's/^[a-z]* //' | tr '\n' ' ')although the database lists it. Files kept changing while it was copied; try again."
+    log "files changed while they were being copied; taking it again"
+    before="$missing"
 done
 flock -u 8
 tar -tzf "$RUN/archive.tar.gz" >/dev/null 2>&1 || fail "archive verify (tar -t) failed"

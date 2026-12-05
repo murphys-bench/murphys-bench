@@ -4,14 +4,15 @@ The database is copied first and the files after it, while MB keeps running. A f
 between is still listed by the copied database but is not in the archive, and a restore of it
 brings back a record whose file is gone. scripts/mb_backup.sh asks this after building an archive.
 
-    python -m core.backup_files SNAPSHOT LISTING APP
+    python -m core.backup_files SNAPSHOT ARCHIVE APP
 
-LISTING is `tar -tzf` of the archive. One line per file that is referred to and not held:
-`here <name>` when it is on this server now, `gone <name>` when it is not there either.
+One line per file that is referred to and not held: `here <name>` when it is on this server now,
+`gone <name>` when it is not there either.
 """
 import os
 import sqlite3
 import sys
+import tarfile
 from pathlib import Path
 
 
@@ -21,7 +22,8 @@ def referenced(snapshot):
     from django.apps import apps
     from django.db import models
     names = set()
-    con = sqlite3.connect(f'file:{snapshot}?mode=ro', uri=True)
+    # As a URI, so that a folder name with # or ? in it is not taken for part of the query.
+    con = sqlite3.connect(f'{Path(snapshot).resolve().as_uri()}?mode=ro', uri=True)
     try:
         for model in apps.get_models():
             for field in model._meta.get_fields():
@@ -39,15 +41,21 @@ def referenced(snapshot):
     return names
 
 
+def held(archive):
+    """The files in the archive, by the names stored in it: tar's own listing escapes some names
+    (café.jpg as caf\\303\\251.jpg). Files only: a folder by a file's name holds nothing of it."""
+    with tarfile.open(archive) as tar:
+        return {member.name.removeprefix('./') for member in tar.getmembers() if member.isfile()}
+
+
 def main(argv):
-    snapshot, listing, app = argv
+    snapshot, archive, app = argv
     os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'murphys_bench.settings')
     import django
     django.setup()
-    with open(listing) as f:
-        held = {line.rstrip('\n').removeprefix('./').rstrip('/') for line in f}
-    for name in sorted(referenced(snapshot) - held):
-        print(f"{'here' if (Path(app) / name).exists() else 'gone'} {name}")
+    names = held(archive)
+    for name in sorted(referenced(snapshot) - names):
+        print(f"{'here' if (Path(app) / name).is_file() else 'gone'} {name}")
     return 0
 
 

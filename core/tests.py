@@ -24383,7 +24383,7 @@ def test_a_restore_is_kept_when_mb_was_already_down(server):
     assert status['state'] == 'failed' and 'sign-in page does not load' in status['message'], status
 
 
-@pytest.mark.parametrize('who', ['the restore', 'recovery'])
+@pytest.mark.parametrize('who', ['the restore', 'recovery', 'the panel cannot be told'])
 def test_a_failed_check_is_still_reported_after_a_second_cut(server, monkeypatch, who):
     """Outside review of #128: the data stays although the page check failed, and the power goes
     again before the panel is told. The next recovery said it had worked."""
@@ -24409,10 +24409,12 @@ def test_a_failed_check_is_still_reported_after_a_second_cut(server, monkeypatch
     told = restore_swap._tell
 
     def cut(*args):
+        if who == 'the panel cannot be told':             # CodeRabbit on #128: the record went with it
+            raise OSError('No space left on device')
         raise SystemExit('the power went')
     monkeypatch.setattr(restore_swap, '_tell', cut)
-    with pytest.raises(SystemExit):
-        if who == 'the restore':
+    with pytest.raises((SystemExit, restore_swap.SwapError)):
+        if who != 'recovery':
             restore_swap.accept(server.app, 'the sign-in page does not load (HTTP 500)')
         else:
             restore_swap.recover_if_needed(server.app)
@@ -24553,8 +24555,10 @@ def test_the_restore_panel_says_what_happened(server):
 def test_a_failed_download_leaves_a_backup_of_the_same_name_alone(server):
     """Outside review of #128: a restore from offsite whose download failed deleted the readable
     local backup that had the same name."""
+    import io
     import shlex
     import subprocess
+    import tarfile
     made = server.python('manage.py', 'shell', '-c', 'from core.models import SiteSettings; s = SiteSettings.get(); '
                          's.backup_offsite_enabled = True; s.backup_s3_bucket = "b"; s.save()')
     assert made.returncode == 0, made.stderr
@@ -24574,8 +24578,19 @@ def test_a_failed_download_leaves_a_backup_of_the_same_name_alone(server):
     assert status['state'] == 'failed' and 'could not download' in status['message'], status
     assert server.archive.read_bytes() == before and server.looks() == 'live'
     # Downloaded fine, under a name that is taken: restored from the download, the local one untouched.
-    status = press(f'cp {shlex.quote(str(server.archive))} "${{@: -1}}"')
-    assert status['state'] == 'succeeded' and server.looks() == 'restored', status
+    # The copy at the destination differs (CodeRabbit on #128), so it shows which one went in.
+    remote = server.folder / 'remote.tar.gz'
+    with tarfile.open(server.archive) as old, tarfile.open(remote, 'w:gz') as tar:
+        for member in old.getmembers():
+            if member.name == 'media/logo.png':
+                data = b'remote logo'
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+            else:
+                tar.addfile(member, old.extractfile(member) if member.isfile() else None)
+    status = press(f'cp {shlex.quote(str(remote))} "${{@: -1}}"')
+    assert status['state'] == 'succeeded', status
+    assert (server.app / 'media' / 'logo.png').read_text() == 'remote logo'
     assert server.archive.read_bytes() == before
     assert not list((server.app / 'backups').glob('.download-*'))
 
@@ -24671,6 +24686,9 @@ def test_nothing_is_put_back_under_a_running_mb(server):
     assert run.returncode != 0 and 'could not be stopped to put your data back, so the restored data is live' in out
     assert server.looks() == 'restored' and server.looks(server.safe()[0]) == 'live'
     assert f'RESTORE KEPT: {server.safe()[0]}' in out
+    # CodeRabbit on #128: written down with why before the record went, and so in the panel.
+    status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
+    assert status['state'] == 'failed' and 'could not be stopped to put your data back' in status['message'], status
 
 
 def test_a_backup_that_does_not_hold_everything_is_refused(server):
@@ -24715,36 +24733,48 @@ def test_a_backup_that_does_not_hold_everything_is_refused(server):
         assert not (server.folder / 'out.tar.gz').exists()
 
 
-@pytest.mark.parametrize('case', ['deleted while it is copied', 'lost before', 'left out'])
+@pytest.mark.parametrize('case', ['deleted while it is copied', 'deleted on the second take too', 'lost before',
+                                  'left out', 'an unusual name', 'a folder by its name'])
 def test_a_backup_holds_every_file_its_database_lists(server, case):
     """Outside review of #128: an attachment deleted after the database was copied and before the
     files were was listed by the backup's database, and missing from it. Backup and restore both said
-    they had worked."""
+    they had worked. CodeRabbit then: a second deletion during the retake was called an old loss; tar's
+    listing escapes some names; a folder by a file's name passed for the file."""
     import shutil
     import sqlite3
     import subprocess
     import tarfile
     from django.template.loader import render_to_string
     app = server.app
+    rows = {'deleted on the second take too': ['kept/photo.jpg', 'since.jpg'], 'lost before': ['kept/lost.jpg'],
+            'an unusual name': ['kept/café #1.jpg'], 'a folder by its name': ['kept/folder.jpg']}.get(case, ['kept/photo.jpg'])
+    if case == 'an unusual name':
+        (app / 'protected' / 'kept' / 'café #1.jpg').write_text('a photo')
+    if case == 'a folder by its name':
+        (app / 'protected' / 'kept' / 'folder.jpg').mkdir()
     con = sqlite3.connect(app / 'db.sqlite3')
-    name = 'kept/lost.jpg' if case == 'lost before' else 'kept/photo.jpg'
-    con.execute("INSERT INTO attachments (content_type_id, object_id, file, original_filename, mime_type, size_bytes,"
-                " created_at) VALUES (1, 1, ?, 'x.jpg', '', 0, '2026-12-01 00:00:00')", (name,))
+    for name in rows:
+        con.execute("INSERT INTO attachments (content_type_id, object_id, file, original_filename, mime_type, size_bytes,"
+                    " created_at) VALUES (1, 1, ?, 'x.jpg', '', 0, '2026-12-01 00:00:00')", (name,))
     con.commit()
     con.close()
-    # tar, as the backup runs it: what happens to the file between copying the database and the files.
+    # Deleted through MB, record and file, between copying the database and the files: on which take.
+    deletions = {'deleted while it is copied': {1: 'kept/photo.jpg'},
+                 'deleted on the second take too': {1: 'kept/photo.jpg', 2: 'since.jpg'}}.get(case, {})
+    (server.folder / 'delete.py').write_text(
+        'import json, os, sqlite3, sys\ncount = sys.argv[1]\n'
+        'n = int(open(count).read()) + 1 if os.path.exists(count) else 1\nopen(count, "w").write(str(n))\n'
+        f'name = json.loads({json.dumps(json.dumps(deletions))}).get(str(n))\n'
+        'if name:\n'
+        f'    os.remove(os.path.join({str(app / "protected")!r}, name))\n'
+        f'    con = sqlite3.connect({str(app / "db.sqlite3")!r})\n'
+        '    con.execute("DELETE FROM attachments WHERE file = ?", (name,))\n    con.commit()\n')
     shim = server.folder / 'tarshim'
     shim.mkdir()
-    real = shutil.which('tar')
-    between = {
-        'deleted while it is copied': (  # once, as someone deleting it through MB would
-            'if [ ! -e "$MB_TEST/deleted" ]; then : > "$MB_TEST/deleted"; rm "$MB_TEST/app/protected/kept/photo.jpg"; '
-            '"$MB_TEST/app/venv/bin/python" "$MB_TEST/delete.py"; fi'),
-        'lost before': ':',
-        'left out': 'set -- --exclude=kept/photo.jpg "$@"'}[case]
-    (server.folder / 'delete.py').write_text(
-        f'import sqlite3\ncon = sqlite3.connect({str(app / "db.sqlite3")!r})\ncon.execute("DELETE FROM attachments")\n'
-        'con.commit()\n')
+    between = ('set -- --exclude=kept/photo.jpg "$@"' if case == 'left out' else
+               '"$MB_TEST/app/venv/bin/python" "$MB_TEST/delete.py" "$MB_TEST/takes"')
+    (shim / 'tar').write_text(f'#!/bin/bash\nif [ "$1" = -czf ]; then {between}; fi\nexec {shutil.which("tar")} "$@"\n')
+    (shim / 'tar').chmod(0o755)
     # A destination, as in the test below: a folder, and an rclone that copies there.
     (server.folder / 'A').mkdir()
     (app / 'bin').mkdir(exist_ok=True)
@@ -24754,16 +24784,15 @@ def test_a_backup_holds_every_file_its_database_lists(server, case):
         '#!/bin/bash\nplace="$MB_TEST/$(cat "$2")"; shift 2\ncase "$1" in\n copy) cp "$2" "$place" ;;\n'
         ' lsf) ls "$place" ;;\n deletefile) rm "$place/$(basename "$2")" ;;\nesac\n')
     (app / 'bin' / 'rclone').chmod(0o755)
-    (shim / 'tar').write_text(f'#!/bin/bash\nif [ "$1" = -czf ]; then {between}; fi\nexec {real} "$@"\n')
-    (shim / 'tar').chmod(0o755)
     env = server.env()
     env['PATH'] = f"{shim}:{env['PATH']}"
     run = subprocess.run(['bash', str(app / 'scripts' / 'mb_backup.sh')], cwd=app, env=env,
                          capture_output=True, text=True, timeout=180)
+    assert (app / 'logs' / 'backup-status.json').exists(), run.stdout + run.stderr
     status = json.loads((app / 'logs' / 'backup-status.json').read_text())
     if case == 'left out':
         assert run.returncode != 0 and 'does not hold protected/kept/photo.jpg' in run.stdout, run.stdout
-        assert status['state'] == 'failed'
+        assert status['state'] == 'failed' and run.stdout.count('taking it again') == 2
         return
     assert run.returncode == 0, run.stdout + run.stderr
     archive, = (server.folder / 'A').glob('mb-backup-*.tar.gz')
@@ -24772,14 +24801,39 @@ def test_a_backup_holds_every_file_its_database_lists(server, case):
         db = next(n for n in held if n.startswith('db-'))
         tar.extract(db, server.folder, filter='data')
     listed = [r[0] for r in _rows(server.folder / db, 'SELECT file FROM attachments')]
-    if case == 'deleted while it is copied':
-        assert 'taking it again' in run.stdout and listed == [] and status.get('warnings') == [], status
+    retakes = run.stdout.count('taking it again')
+    if case.startswith('deleted'):
+        assert listed == [] and status.get('warnings') == [], status
+        assert retakes == len(deletions), run.stdout
+    elif case == 'an unusual name':
+        assert listed == rows and 'protected/kept/café #1.jpg' in held and retakes == 0, run.stdout
+        assert status.get('warnings') == []
     else:
-        assert listed == [name] and 'protected/kept/lost.jpg' not in held
+        assert listed == rows and retakes == 1
         warning, = status['warnings']
-        assert 'protected/kept/lost.jpg' in warning and 'already missing from this server' in warning
+        assert f'protected/{rows[0]}' in warning and 'already missing from this server' in warning
         page = render_to_string('core/partials/backup_status.html', {'backup_status': status})
-        assert 'The backup worked, but' in page and 'protected/kept/lost.jpg' in page
+        assert 'The backup worked, but' in page and f'protected/{rows[0]}' in page
+        # A backup that then failed still shows them, without saying it worked (CodeRabbit on #128).
+        page = render_to_string('core/partials/backup_status.html', {'backup_status': {**status, 'state': 'failed'}})
+        assert 'Also found' in page and f'protected/{rows[0]}' in page and 'worked' not in page
+
+
+def test_the_file_check_reads_a_database_in_a_folder_with_a_hash_in_its_name(server):
+    """CodeRabbit on #128: opened as a URI, /srv/shop#1/... was read as /srv/shop, which has no tables,
+    so nothing was found missing."""
+    import shutil
+    import sqlite3
+    from core import backup_files
+    folder = server.folder / 'shop#1?x'
+    folder.mkdir()
+    shutil.copy(server.app / 'db.sqlite3', folder / 'db.sqlite3')
+    con = sqlite3.connect(folder / 'db.sqlite3')
+    con.execute("INSERT INTO attachments (content_type_id, object_id, file, original_filename, mime_type, size_bytes,"
+                " created_at) VALUES (1, 1, 'kept/photo.jpg', 'x.jpg', '', 0, '2026-12-01 00:00:00')")
+    con.commit()
+    con.close()
+    assert 'protected/kept/photo.jpg' in backup_files.referenced(folder / 'db.sqlite3')
 
 
 def test_old_backups_are_cleared_out_only_where_the_new_one_went(server):
@@ -25264,6 +25318,8 @@ def test_restored_data_that_was_worked_on_is_never_taken_back(server):
     assert run.returncode != 0 and 'already being worked on, so it was kept' in out, out
     assert _rows(server.app / 'db.sqlite3', 'SELECT count(*) FROM typed')[0][0] >= 1
     assert server.looks(server.safe()[0]) == 'live' and server.service()[-1] == 'start'
+    status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
+    assert status['state'] == 'failed' and 'already being worked on, so it was kept' in status['message'], status
 
 
 @pytest.mark.parametrize('case', ['stop fails', 'worked on', 'page loads late', 'never started', 'was down and still is',
@@ -25358,6 +25414,61 @@ def test_after_a_power_cut_mb_starting_does_not_lock_out_the_job_that_finishes_i
         mb.wait()
 
 
+def test_recovery_decides_by_the_record_it_reads_under_the_lock(server, monkeypatch):
+    """CodeRabbit on #128: the record was read before the operation lock was held, and that older
+    read decided whether to take the maintenance lock alone. Here it is out of date: the swap is
+    finished and MB runs on it, with its share, so waiting for the lock alone would never end."""
+    import fcntl
+    import tarfile
+    from core import restore_swap
+    new = server.app / '.restore-x' / 'new'
+    new.mkdir(parents=True)
+    safe = server.app / 'backups' / 'pre-restore-x'
+    safe.mkdir()
+    with tarfile.open(server.archive) as tar:
+        tar.extractall(new, filter='fully_trusted')
+    (new / 'db-20261203-020000.sqlite3').rename(new / 'db.sqlite3')
+    (new / '.env').unlink()
+    (new / 'backup-config.env').write_text("# Generated by Murphy's Bench (test)\n")
+    restore_swap.begin(server.app, 'restore', server.app / '.restore-x', safe, was_up=True, owner=_a_dead_pid())
+    restore_swap.swap(server.app)
+    read, reads = restore_swap.read, []
+
+    def older_first(app):
+        plan = read(app)
+        reads.append(1)
+        return {**plan, 'phase': 'swapping'} if plan and len(reads) == 1 else plan
+    monkeypatch.setattr(restore_swap, 'read', older_first)
+    monkeypatch.setattr(restore_swap, '_service', lambda verb: True)
+    monkeypatch.setattr(restore_swap, 'sign_in_page', lambda app: '200')
+    mb = open(server.app / 'logs' / 'maintenance.lock')
+    fcntl.flock(mb, fcntl.LOCK_SH)                         # MB, running on the restored data
+    try:
+        restore_swap.recover_if_needed(server.app, patience=1)
+    finally:
+        mb.close()
+    assert read(server.app) is None and server.looks() == 'restored'
+
+
+def test_a_restore_that_has_not_moved_anything_yet_is_not_waited_for(server):
+    """CodeRabbit on #128: a part of MB that started while a restore was at `stopped` waited for it
+    to end, two minutes, and then refused to run. Nothing has moved then, and its share keeps the swap
+    from starting until it is done."""
+    import fcntl
+    import time
+    from core import restore_swap
+    operation = open(server.app / 'logs' / 'operation.lock', 'a')
+    fcntl.flock(operation, fcntl.LOCK_EX)                  # the restore, alive
+    try:
+        restore_swap.begin(server.app, 'restore', server.app / '.restore-x', server.app / 'backups' / 'x')
+        began = time.monotonic()
+        assert restore_swap.recover_if_needed(server.app, patience=5) is None
+        assert time.monotonic() - began < 2 and restore_swap.read(server.app)['phase'] == 'stopped'
+    finally:
+        operation.close()
+        restore_swap.end(server.app)
+
+
 def test_a_job_holding_on_after_a_failed_check_leaves_mb_running(server):
     """CodeRabbit on #128: the page check failed, MB was stopped to put the data back, and a job
     that came in meanwhile did not finish in time. The data stayed and MB stayed stopped."""
@@ -25369,4 +25480,6 @@ def test_a_job_holding_on_after_a_failed_check_leaves_mb_running(server):
     run, out = server.restore(RESTORE_JOB_WAIT='1')
     assert run.returncode != 0 and 'A background job was still running' in out, out
     assert server.looks() == 'restored' and server.service()[-2:] == ['stop', 'start'], server.service()
+    status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
+    assert status['state'] == 'failed' and 'a background job was still running' in status['message'], status
 
