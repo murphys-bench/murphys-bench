@@ -25315,6 +25315,14 @@ def _swap_state(root):
                                       'backup-config.env', '.rclone.conf'))
 
 
+@pytest.fixture
+def small_swaps(monkeypatch):
+    """_swap_folder's files are a word each, the database included: these tests are about the renames,
+    so the check that a prepared database is whole passes them."""
+    from core import restore
+    monkeypatch.setattr(restore, '_whole_database', lambda path: True)
+
+
 def _swap_record(root, kind):
     from core import restore
     rec = {'kind': kind, 'step': 'about-to-stop', 'archive': 'a.tar.gz', 'name': 'a.tar.gz', 'work': str(root / 'work'),
@@ -25326,7 +25334,7 @@ def _swap_record(root, kind):
 
 @pytest.mark.parametrize('kind', ['restore', 'update'])
 @pytest.mark.parametrize('works', [True, False])
-def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatch, kind, works):
+def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatch, kind, works, small_swaps):
     """Review round 4: killed right after the restored database went in, MB was left with it beside
     the live photos. Here the power goes after every single change the swap makes on disk, and
     again after every change made while putting that right."""
@@ -25416,7 +25424,7 @@ def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatc
     assert _swap_state(root) == new and tried > 100
 
 
-def test_what_was_unpacked_is_on_the_disk_before_it_goes_live(tmp_path, monkeypatch):
+def test_what_was_unpacked_is_on_the_disk_before_it_goes_live(tmp_path, monkeypatch, small_swaps):
     """Found by cutting the power to a real server: the files had been renamed into place and were
     empty, because their contents had not been written yet."""
     from core import restore
@@ -25434,7 +25442,7 @@ def test_what_was_unpacked_is_on_the_disk_before_it_goes_live(tmp_path, monkeypa
     assert order[2:-1] == ['swapping', 'rename'] * (len(order[2:-1]) // 2) and len(order) > 10
 
 
-def test_going_back_survives_a_power_cut_too(tmp_path, monkeypatch):
+def test_going_back_survives_a_power_cut_too(tmp_path, monkeypatch, small_swaps):
     """Step 8, putting back, cut after every change it makes on disk."""
     from core import restore, restore_swap
     root = tmp_path / 'app'
@@ -25559,7 +25567,7 @@ def test_a_job_looks_again_after_taking_the_lock_again(monkeypatch, settings):
         assert left == []
 
 
-def test_whoever_waits_knows_a_restore_from_somebody_putting_it_right(tmp_path, monkeypatch):
+def test_whoever_waits_knows_a_restore_from_somebody_putting_it_right(tmp_path, monkeypatch, small_swaps):
     import fcntl
     import os
     from core import restore
@@ -25705,10 +25713,10 @@ def test_after_a_power_cut_mb_starting_does_not_lock_out_the_job_that_finishes_i
     # MB, as it comes up at boot: through the door, and then holding its share.
     mb = subprocess.Popen([sys.executable, '-c', (
         'import sys, time; sys.path.insert(0, "."); import core.restore as r; r.in_the_service = lambda: True; '
-        'from core.restore_swap import before_anything_opens_the_database as b; b("."); print("up", flush=True); '
+        'from core.restore_swap import before_anything_opens_the_database as b; b("."); print("MB IS RUNNING", flush=True); '
         'time.sleep(900)')], cwd=server.app, env=server.env(), stdout=subprocess.PIPE, text=True)
     try:
-        assert _line_within(mb.stdout, 'up', 60)
+        assert _line_within(mb.stdout, 'MB IS RUNNING', 60)
         assert restore.read(server.app)['step'] == 'in-place', 'MB cannot ask itself for its page'
         began = time.monotonic()
         run = server.python('manage.py', 'check_sla_overdue')
@@ -25887,7 +25895,7 @@ def test_a_backup_never_clears_away_a_work_folder_another_run_is_still_making(se
     assert not abandoned.exists() and not making.exists() and (server.folder / 'out.tar.gz').exists()
 
 
-def test_mb_never_runs_on_data_that_is_about_to_be_taken_back(tmp_path, monkeypatch):
+def test_mb_never_runs_on_data_that_is_about_to_be_taken_back(tmp_path, monkeypatch, small_swaps):
     """CodeRabbit on #128: a swap that had finished its renames but not written `in-place`, or a put
     back written down but not begun, looked whole, so MB could run on it; whatever was done there was
     then taken back with it."""
@@ -25922,3 +25930,72 @@ def test_the_scripts_never_read_a_setting_that_may_be_unset_without_a_default():
             if not found[2].startswith((':-', ':+', '-', '+', ':?')):
                 bad.append(f'{script.name}: {found[0]}')
     assert not bad, bad
+
+
+def test_what_was_prepared_is_on_the_disk_before_the_record_names_it(tmp_path, monkeypatch):
+    """Found on the test server: an update's undo cut off by the power at step 4. The record was on the
+    disk, the prepared copy it names was not, and recovery swapped in an empty database."""
+    from core import restore
+    app = tmp_path / 'app'
+    (app / 'logs').mkdir(parents=True)
+    (app / 'backups').mkdir()
+    archive = app / 'backups' / 'a.tar.gz'
+    archive.write_text('x')
+    order = []
+    monkeypatch.setattr(restore, 'APP', app)
+    monkeypatch.setattr(restore, '_operation_lock', lambda app: (None, True))
+    monkeypatch.setattr(restore, '_prepare', lambda app, opts, work: (False, [], app / 'backups'))
+    monkeypatch.setattr(restore, 'sign_in_page', lambda app: '200')
+    monkeypatch.setattr(restore.os, 'sync', lambda: order.append('sync'))
+
+    def write(app, rec):
+        order.append(f'record {rec["step"]}')
+        raise _PowerCut
+    monkeypatch.setattr(restore, '_write', write)
+    monkeypatch.setenv('RESTORE_YES', '1')
+    with pytest.raises(_PowerCut):
+        restore.run([str(archive)])
+    assert order == ['sync', 'record about-to-stop']
+
+
+def test_a_damaged_prepared_database_is_never_put_in_place(server, monkeypatch):
+    """However it came to be damaged (a disk that said it had written what it had not), the update's
+    undo stops there: nothing moves, MB is not started on the failed update's data, and the record stays."""
+    from core import restore
+    work, _ = _left_at(server, 'about-to-stop', kind='update')
+    (work / 'new' / 'db.sqlite3').write_bytes(b'\0' * 4096)
+    monkeypatch.setattr(restore, '_service', lambda verb: True)
+    with pytest.raises(restore.RestoreError, match='damaged'):
+        restore.finish(server.app, restore.read(server.app), 'job')
+    assert restore.read(server.app)['step'] == 'about-to-stop' and server.looks() == 'live'
+    assert not restore.safe_to_run(server.app, restore.read(server.app))
+
+
+def test_an_update_undo_finished_by_mb_itself_is_checked_by_the_next_job(server):
+    """Found on the test server: after the power cut, MB itself put the data from before the update back
+    as it started, and said it was done without anyone asking for the sign-in page."""
+    import sys
+    import subprocess
+    from core import restore
+    _left_at(server, 'about-to-stop', kind='update')
+    (server.folder / 'service').write_text('start\nstop\n')
+    # MB, as it comes up at boot: through the door, and then running (holding its share).
+    mb = subprocess.Popen([sys.executable, '-c', (
+        'import sys, time; sys.path.insert(0, "."); import core.restore as r; r.in_the_service = lambda: True; '
+        'from core.restore_swap import before_anything_opens_the_database as b; b("."); print("MB IS RUNNING", flush=True); '
+        'time.sleep(900)')], cwd=server.app, env=server.env(), stdout=subprocess.PIPE, text=True)
+    try:
+        assert _line_within(mb.stdout, 'MB IS RUNNING', 120)
+        rec = restore.read(server.app)
+        assert server.looks() == 'restored' and rec['step'] == 'decided' and not rec.get('checked')
+        assert not restore._owner_is_alive(rec), 'the job would wait for MB to end'
+        assert not (server.app / 'logs' / 'restore-status.json').exists(), 'it said it was done'
+        with open(server.folder / 'service', 'a') as f:
+            f.write('start\n')                      # MB, up
+        server.recover()                            # the next of its jobs, while MB runs
+    finally:
+        mb.kill()
+        mb.wait()
+    status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
+    assert restore.read(server.app) is None and status['state'] == 'succeeded', status
+    assert 'before the update is back' in status['message']

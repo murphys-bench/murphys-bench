@@ -36,7 +36,7 @@ def _passes(app, rec):
     for its own sign-in page, so the next of its jobs does that."""
     if rec is None or restore.attended(app, rec):
         return True
-    return rec.get('step') == 'in-place' and restore.in_the_service() and restore.safe_to_run(app, rec)
+    return restore.waits_for_a_page_check(rec) and restore.in_the_service() and restore.safe_to_run(app, rec)
 
 
 def held_share(app, patience=1800):

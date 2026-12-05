@@ -199,6 +199,13 @@ def safe_to_run(app, rec):
     return data is not None
 
 
+def waits_for_a_page_check(rec):
+    """In place and whole, and not yet known to load: done only when the sign-in page loads, which MB
+    itself, starting, cannot ask for. The next of its jobs does."""
+    return rec.get('step') == 'in-place' or (rec.get('step') == 'decided' and rec.get('kind') == 'update'
+                                            and rec.get('decision') == 'keep' and not rec.get('checked'))
+
+
 def attended(app, rec):
     """Somebody alive is seeing to it, and what is there is whole: nothing to wait for. A swap needs
     every share of the maintenance lock gone, so it waits for whoever goes on."""
@@ -378,11 +385,27 @@ def _rename(source, target):
     _sync_folder(Path(target).parent)
 
 
+def _whole_database(path):
+    """Whether that is an SQLite database whose pages all read back, with MB's tables in it."""
+    import sqlite3
+    try:
+        con = sqlite3.connect(f'{Path(path).resolve().as_uri()}?mode=ro', uri=True)
+        try:
+            ok = con.execute('PRAGMA quick_check').fetchone()[0] == 'ok'
+            return ok and con.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table'").fetchone()[0] >= 50
+        finally:
+            con.close()
+    except sqlite3.DatabaseError:
+        return False
+
+
 def _plan_names(app, rec):
     app, new, safe = Path(app), Path(rec['work']) / 'new', Path(rec['safe'])
     for name in NEEDED:
         if not _there(new / name):
             raise RestoreError(f'{name} is missing from what was prepared')
+    if not _whole_database(new / 'db.sqlite3'):
+        raise RestoreError(f'the database prepared in {rec["work"]} is damaged, so it was not put in place')
     names = [{'name': n, 'old': _there(app / n), 'new': n not in SIDES and _there(new / n)}
              for n in (*SIDES, *NAMES)
              # .env is replaced only when one was prepared. The schedule's files always are: none
@@ -505,12 +528,14 @@ class _Finish:
                     self.telling(False, 'Your data was put back as it was.', undone=True)
             elif step == 'in-place':
                 if self.by == 'mb':
-                    return None                          # the next job asks for the page
+                    return self.leave_to_the_next_job()
                 self.let_go_of_jobs()
                 _reached('6')
                 self.started = _start_mb()
                 self.check(_wait_for_sign_in(self.app) if self.started else '000')
             elif step == 'decided':
+                if waits_for_a_page_check(self.rec) and self.by == 'mb':
+                    return self.leave_to_the_next_job()
                 if self.rec['decision'] == 'keep':
                     self.keep()
                 else:
@@ -522,6 +547,13 @@ class _Finish:
                 return self.tell()
             else:
                 raise RestoreError(f'the record names a step this version does not know: {step}')
+
+    def leave_to_the_next_job(self):
+        """MB itself, starting, cannot ask for its own sign-in page: the next of its jobs does. It is
+        no longer this one's, so that the job does not wait for MB to end."""
+        if self.rec.get('owner', [0])[0] == os.getpid():
+            self.write(owner=[0, '', ''])
+        return None
 
     # Step 4 and 8: nothing of MB running -------------------------------------------------------
     def stop_mb(self):
@@ -874,6 +906,10 @@ def run(argv):
                'archive': str(Path(opts['archive']).resolve()), 'name': opts['name'] or Path(opts['archive']).name,
                'work': str(work), 'safe': str(safe), 'running_before': running_before, 'loaded_before': loaded_before,
                'names': [], 'notes': notes, 'owner': _owner()}
+        # What the record names, on the disk before the record is: after a power cut, recovery may swap
+        # in what was prepared, and a copy still on its way to the disk comes back empty (found on the
+        # test server, an update's undo cut off at step 4).
+        os.sync()
         try:
             _write(app, rec)
         except OSError as exc:
