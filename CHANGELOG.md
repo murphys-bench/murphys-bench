@@ -16,6 +16,10 @@ the Unreleased entries move under that version and prod gets a single update.
 - The installer asks for the shop's time zone and sets the server's clock to it. It used to write Pacific for everyone.
 - Settings warns when the server's clock is not on the shop's time, with the command that fixes it.
 
+### Security
+
+- The onsite backup password is no longer passed to rclone as an argument, where a timeout could show it in Settings. One that starts with a dash now works.
+
 ### Fixed
 
 - Paid dates, invoiced dates, Reports, exports, mileage and days open use the shop's own day. From late afternoon Pacific they were already on tomorrow, so an evening payment could count in the wrong month.

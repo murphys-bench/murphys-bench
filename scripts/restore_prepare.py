@@ -81,9 +81,9 @@ if newer:
 # ── The key ─────────────────────────────────────────────────────────────────
 # Before migrating: a migration that moves a secret reads it and saves it again, and with the
 # wrong key that turns it into something no one key opens.
-from core.key_check import count_secrets, encrypted_columns  # noqa: E402
+from core.key_check import count_encrypted, encrypted_columns  # noqa: E402
 
-opened, shut = count_secrets(DB, settings.FIELD_ENCRYPTION_KEY, encrypted_columns(connection))
+opened, shut = count_encrypted(DB, settings.FIELD_ENCRYPTION_KEY, encrypted_columns(connection))
 if shut and not ACCEPT_UNREADABLE:
     how_many = 'The' if not opened else f'{shut} of the {opened + shut}'
     refuse(f'{how_many} passwords and other private details saved in this backup were encrypted with a '

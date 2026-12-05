@@ -27,7 +27,7 @@ def encrypted_columns(connection):
                    for field in model._meta.local_fields if type(field).__name__.startswith('Encrypted')})
 
 
-def count_secrets(db, key, columns):
+def count_encrypted(db, key, columns):
     """(opened, not opened) over the encrypted values in those columns of the file."""
     keys = key if isinstance(key, (list, tuple)) else [key]
     crypter = MultiFernet([Fernet(k) for k in keys])

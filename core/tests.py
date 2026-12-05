@@ -9359,6 +9359,11 @@ def test_obscure_password_is_not_plaintext():
     from core import backup_ops
     obscured = backup_ops._obscure(backup_ops.rclone_bin(), 'nassecret')
     assert obscured and obscured != 'nassecret'
+    import subprocess
+    for password in ('-starts with a dash', 'quotes \'" and $signs', 'ünïcode'):
+        stored = backup_ops._obscure(backup_ops.rclone_bin(), password)
+        back = subprocess.run([backup_ops.rclone_bin(), 'reveal', '--', stored], capture_output=True, text=True)
+        assert back.stdout.rstrip('\n') == password
 
 
 def test_obscure_raises_on_rclone_failure(monkeypatch):
@@ -9375,6 +9380,28 @@ def test_obscure_raises_on_rclone_failure(monkeypatch):
     monkeypatch.setattr(backup_ops.subprocess, 'run', lambda *a, **k: _FakeResult())
     with pytest.raises(backup_ops.BackupConfigError):
         backup_ops._obscure(backup_ops.rclone_bin(), 'nassecret')
+
+
+@pytest.mark.parametrize('script, says', [
+    ('echo "unknown flag in $*: $(cat)" >&2; exit 1', 'exit 1'), ('sleep 30', 'did not answer'), (None, 'could not be run')])
+def test_a_backup_password_is_never_in_an_error_or_a_command(tmp_path, monkeypatch, script, says):
+    """It was an argument to rclone, and a timeout's message repeats the whole command."""
+    import subprocess
+    from core import backup_ops
+    seen, real_run = [], subprocess.run
+
+    def run(args, **kwargs):
+        seen.append(args)
+        return real_run(args, **{**kwargs, 'timeout': 0.5})
+    monkeypatch.setattr(backup_ops.subprocess, 'run', run)
+    rclone = tmp_path / 'rclone'
+    if script:
+        rclone.write_text(f'#!/bin/bash\n{script}\n')
+        rclone.chmod(0o755)
+    with pytest.raises(backup_ops.BackupConfigError, match=says) as caught:
+        backup_ops._obscure(rclone, '-known password')
+    assert 'known password' not in str(caught.value) and caught.value.__cause__ is None
+    assert 'known password' not in str(seen)
 
 
 @pytest.mark.django_db
@@ -23891,21 +23918,21 @@ def test_a_restore_stops_when_any_password_would_be_unreadable(tmp_path):
 def test_the_key_check_counts_what_a_key_opens(tmp_path):
     import sqlite3
     from cryptography.fernet import Fernet
-    from core.key_check import count_secrets
+    from core.key_check import count_encrypted
     a, b, db = Fernet.generate_key(), Fernet.generate_key(), tmp_path / 'x.sqlite3'
     con = sqlite3.connect(db)
     con.execute('CREATE TABLE "odd ""name" (id INTEGER, "the ""secret" TEXT, body TEXT)')
     con.commit()
     where = [('odd "name', 'the "secret')]
-    assert count_secrets(db, a, where) == (0, 0)
+    assert count_encrypted(db, a, where) == (0, 0)
     con.executemany('INSERT INTO "odd ""name" VALUES (?, ?, ?)', [
         (1, Fernet(a).encrypt(b'one').decode(), 'gAAAAA in a note'), (2, Fernet(a).encrypt(b'').decode(), ''),
         (3, Fernet(b).encrypt(b'two').decode(), ''), (4, 'from before it was encrypted', ''), (5, None, ''), (6, '', '')])
     con.commit()
     con.close()
-    assert count_secrets(db, a, where) == (2, 1)
-    assert count_secrets(db, Fernet.generate_key(), where) == (0, 3)
-    assert count_secrets(db, [b, a], where) == (3, 0)
+    assert count_encrypted(db, a, where) == (2, 1)
+    assert count_encrypted(db, Fernet.generate_key(), where) == (0, 3)
+    assert count_encrypted(db, [b, a], where) == (3, 0)
 
 
 class _PretendServer:
