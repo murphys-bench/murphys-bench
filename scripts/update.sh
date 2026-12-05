@@ -68,6 +68,8 @@ command -v git >/dev/null || fail "git not installed"
 command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux). NOTHING HAS BEEN CHANGED."
 mkdir -p logs
 [ -e logs/operation.lock ] || : > logs/operation.lock
+# exec ends the script outright on a file it cannot open, before fail can say nothing changed.
+[ -r logs/operation.lock ] || fail "logs/operation.lock cannot be read. NOTHING HAS BEEN CHANGED. It should belong to the user Murphy's Bench runs as."
 exec 7<logs/operation.lock
 flock -n 7 || fail "a restore, an install or another update is running. NOTHING HAS BEEN CHANGED. Try again when it has finished."
 # A restore that was cut off in the middle comes first: what is live may be a mix.

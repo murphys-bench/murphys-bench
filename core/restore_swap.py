@@ -7,6 +7,10 @@ before the first rename, and every part of MB looks for that file before it can 
 database: murphys_bench/settings.py for the web app and every command, the scripts for
 themselves. Whoever finds it, with no restore running, puts things right and starts MB.
 
+Every such process also holds logs/maintenance.lock shared for as long as it lives (held_share
+below), and a restore swaps only with that lock to itself, after stopping MB. So nothing that has
+come through that door can have the database open while the swap is under way, whenever it came.
+
 Standard library only, and no Django: it runs before settings are loaded.
 
     python -m core.restore_swap begin restore|update WORK SAFE WAS_UP   MB is about to be stopped
@@ -173,7 +177,18 @@ def _go_forward(app, plan):
         if not _there(app / name):
             raise SwapError(f'{name} did not get into place')
     plan['phase'] = 'swapped'
+    plan['stamp'] = _stamp(app)
     _write(app, plan)
+
+
+def _stamp(app):
+    """What the database looks like on disk. Anything that writes to it changes this."""
+    db, wal = Path(app) / 'db.sqlite3', Path(app) / 'db.sqlite3-wal'
+    return [db.stat().st_size, db.stat().st_mtime_ns, wal.stat().st_size if wal.exists() else 0]
+
+
+class InUse(SwapError):
+    """The restored data has been worked on since it went in. Taking it back would lose that."""
 
 
 def undo(app):
@@ -181,6 +196,8 @@ def undo(app):
     app, plan = Path(app), read(app)
     if plan is None or plan['phase'] in ('stopped', 'accepted'):
         return
+    if plan['phase'] == 'swapped' and plan.get('stamp') and _stamp(app) != plan['stamp']:
+        raise InUse('the restored data has been used since it went in')
     new, safe = Path(plan['work']) / 'new', Path(plan['safe'])
     if plan['phase'] != 'swapping':
         plan['phase'] = 'swapping'
@@ -295,13 +312,14 @@ def _wait_for_sign_in(app):
     return False
 
 
-def recover(app):
-    """Put an unfinished one right. Only with the operation lock held. Its record goes last, after
-    MB is started: cut off again anywhere in here, it is put right again from where it got to."""
+def recover(app, jobs=None):
+    """Put an unfinished one right. Only with the operation lock held, and `jobs`, the maintenance
+    lock, held alone. Its record goes last, after MB is started: cut off again anywhere in here, it
+    is put right again from where it got to."""
     app, plan = Path(app), read(app)
     if plan is None:
         return None
-    started = False
+    started, failed = False, ''
     if plan['phase'] == 'swapping' and plan['kind'] == 'update':
         # An update was undoing itself. What is live is what failed, so go on to the data from
         # before it, which goes with the code that is already back.
@@ -309,28 +327,46 @@ def recover(app):
     elif plan['phase'] == 'swapping':
         undo(app)
     elif plan['phase'] == 'swapped' and plan['kind'] == 'restore' and plan.get('was_up'):
+        # Finish it the way the restore would have: start MB and ask for the page. MB has to come
+        # through the door to answer, so let go of the lock while it does, and take it back alone
+        # before going back on anything.
+        plan['owner'] = [os.getpid(), _boot()]
+        _write(app, plan)
+        if jobs is not None:
+            fcntl.flock(jobs, fcntl.LOCK_UN)
         started = _start_mb()
-        if not _wait_for_sign_in(app) and _service('stop'):
-            undo(app)
-            started = False
+        if not _wait_for_sign_in(app):
+            if not _service('stop'):
+                failed = "the sign-in page does not load, and Murphy's Bench could not be stopped to put your data back"
+            elif jobs is not None and not _take(jobs, 300):
+                failed = 'the sign-in page does not load, and a background job did not finish in time to put your data back'
+            else:
+                try:
+                    undo(app)
+                except InUse:
+                    failed = 'the sign-in page does not load, and the restored data was already being worked on, so it was kept'
+                started = False
     plan = read(app)
     kept = plan['phase'] in ('swapped', 'accepted')
     if not started:
         started = _start_mb()
-    if kept:
+    if failed:
+        outcome = f'The restored data is in place, but {failed}. What was live before is in {plan["safe"]}.'
+    elif kept:
         outcome = 'The restored data is in place.'
     else:
         outcome = PUT_BACK if plan.get('undone') else 'Nothing was changed.'
         _drop_safe(Path(plan['safe']))
     if not started:
         outcome += " Murphy's Bench could not be started: run sudo systemctl start murphys-bench"
+        failed = failed or 'not started'
     message = f'A restore was cut off in the middle, by a power cut or by being stopped outright. {outcome}'
     with open(app / 'logs' / 'restore.log', 'a') as f:
         f.write(f'{time.strftime("%F %T %z")} restore: {message}\n')
     if kept:
         plan.update(phase='accepted')
         _write(app, plan)
-    _tell(app, 'succeeded' if kept else 'failed', message, plan['safe'] if kept else '')
+    _tell(app, 'succeeded' if kept and not failed else 'failed', message, plan['safe'] if kept else '')
     shutil.rmtree(plan['work'], ignore_errors=True)
     end(app)
     return message
@@ -347,62 +383,96 @@ def holds(app, fd):
     return (ours.st_dev, ours.st_ino) == (theirs.st_dev, theirs.st_ino)
 
 
-def _lock(app, name, wait):
-    """The open file holding logs/<name> alone, or None if it stayed taken."""
-    fd, until = os.open(Path(app) / 'logs' / name, os.O_RDONLY | os.O_CREAT, 0o664), time.monotonic() + wait
+def _take(fd, wait, kind=fcntl.LOCK_EX):
+    until = time.monotonic() + wait
     while True:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd
+            fcntl.flock(fd, kind | fcntl.LOCK_NB)
+            return True
         except BlockingIOError:
             if time.monotonic() >= until:
-                os.close(fd)
-                return None
+                return False
             time.sleep(0.1)
+
+
+def _lock(app, name, wait):
+    """The open file holding logs/<name> alone, or None if it stayed taken."""
+    fd = os.open(Path(app) / 'logs' / name, os.O_RDONLY | os.O_CREAT, 0o664)
+    if _take(fd, wait):
+        return fd
+    os.close(fd)
+    return None
+
+
+_SHARES = {}        # this process's share of each install's logs/maintenance.lock, held while it lives
+
+
+def _let_go(app):
+    fd = _SHARES.pop(str(Path(app).resolve()), None)
+    if fd is not None:
+        os.close(fd)
 
 
 def recover_if_needed(app, locked=False, patience=120):
     """Nothing to do, almost always. Otherwise: with no restore running, put it right; with one
     running, wait out the moment in which its data is mixed. `locked`: the caller has the
-    operation lock already."""
+    operation lock already. This process's own share is let go meanwhile."""
     until = time.monotonic() + patience
     while True:
         plan = read(app)
         if plan is None:
             return None
-        if plan['phase'] in ('swapped', 'accepted') and in_the_service():
-            return None                          # whole, and only a job outside can ask for the page
+        if plan['phase'] in ('swapped', 'accepted') and (in_the_service() or _owner_is_alive(plan)):
+            return None                          # whole, and being finished by someone
         operation = None if locked else _lock(app, 'operation.lock', 0)
         if locked or operation is not None:
+            _let_go(app)
             # Jobs that were already waiting when it was cut off are let go at the same moment.
             jobs = _lock(app, 'maintenance.lock', patience)
             if jobs is None:
                 raise SwapError('a background job did not finish')
             try:
-                return recover(app)
+                return recover(app, jobs)
             finally:
                 os.close(jobs)
                 if operation is not None:
                     os.close(operation)
-        if plan['phase'] != 'swapping' and _owner_is_alive(plan):
-            return None                          # the restore is at it, and this moment is no mix
         if time.monotonic() >= until:
             raise SwapError('a restore has been replacing the data for too long')
         time.sleep(0.1)
 
 
+def held_share(app, patience=1800):
+    """Take this process's share, and keep it: a restore swaps only when it has the lock alone. Then
+    look for an unfinished one, with the share held so that none can begin meanwhile."""
+    logs, key = Path(app) / 'logs', str(Path(app).resolve())
+    if not logs.is_dir():
+        return                                   # a checkout that was never installed: nothing to restore
+    while True:
+        if key not in _SHARES:
+            fd = os.open(logs / 'maintenance.lock', os.O_RDONLY | os.O_CREAT, 0o664)
+            if not _take(fd, patience, fcntl.LOCK_SH):
+                os.close(fd)
+                raise SwapError('a restore has had the data to itself for too long')
+            _SHARES[key] = fd
+        if read(app) is None:
+            return
+        plan = read(app)
+        if plan['phase'] in ('swapped', 'accepted') and (in_the_service() or _owner_is_alive(plan)):
+            return
+        recover_if_needed(app)
+
+
 def before_anything_opens_the_database(app):
     """For settings.py. Refuses to go on with a mix of two databases' worth of files."""
-    if not journal_path(app).exists():
-        return
     try:
-        recover_if_needed(app)
+        held_share(app)
     except Exception as exc:
         plan = read(app) or {}
-        raise SystemExit(
-            f"Murphy's Bench is not starting: a restore was cut off in the middle and could not be put right "
-            f"({exc}). What was live is in {plan.get('safe')}, and what was being restored in {plan.get('work')}. "
-            f'Nothing in either has been deleted.') from exc
+        where = (f" What was live is in {plan.get('safe')}, and what was being restored in {plan.get('work')}. "
+                 'Nothing in either has been deleted.') if plan else ''
+        raise SystemExit(f"Murphy's Bench is not starting: a restore was cut off in the middle and could not be "
+                         f'put right ({exc}).{where}') from exc
 
 
 def main(args):

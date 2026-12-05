@@ -46,6 +46,7 @@ cd "$APP"
 WHY=""          # the reason, for the last line and the Restore panel
 WORK=""; SAFE=""
 BEGUN=0; STOPPED=0; STARTED=0; ACCEPTED=0
+JOBS=0          # the maintenance lock: 1 held alone, 2 let go so that MB could start
 
 # With the offset from UTC, so Settings can show the line in the shop's time.
 log()  { echo "$(date '+%F %T %z') restore: $*"; }
@@ -75,12 +76,26 @@ finish() {
             BEGUN=0; STOPPED=0
             swap end
             echo "RESTORE KEPT: $SAFE"
+        elif [ "$BEGUN" = 1 ] && [ "$JOBS" = 2 ] && ! flock -w 300 8; then
+            # A job came in while MB was being checked, and is still at it.
+            outcome="A background job was still running, so your data could not be put back. The restored data is live."
+            BEGUN=0; STOPPED=0
+            swap end
+            echo "RESTORE KEPT: $SAFE"
         elif [ "$BEGUN" = 1 ]; then
             case "$(phase)" in swapping|swapped) outcome="Your data was put back as it was." ;; esac
-            if ! swap undo; then
+            if ! swap undo 2>"$WORK/undo"; then
+                if grep -q "used since it went in" "$WORK/undo"; then
+                    outcome="The restored data was already being worked on, so it was kept. What was live before is in $SAFE."
+                    STOPPED=0
+                    swap end
+                    start_mb || outcome="$outcome Murphy's Bench could not be started: run sudo $SYSTEMCTL start murphys-bench"
+                    echo "RESTORE KEPT: $SAFE"
+                else
                 outcome="It could NOT all be put back, and Murphy's Bench is stopped. What was live is in $SAFE. Starting Murphy's Bench tries again to put it back."
                 STOPPED=0; WORK=""
                 echo "RESTORE KEPT: $SAFE"
+                fi
             else
                 if [ "$FROM_UPDATE" = 1 ] && [ "$STOPPED" = 1 ]; then
                     # What is live is what the update left behind, under the code from before it.
@@ -194,17 +209,6 @@ if [ "${RESTORE_YES:-0}" != "1" ]; then
     [ "${ans:-}" = "RESTORE" ] || fail "Cancelled."
 fi
 
-# 4) Nothing may write from here until it is done. Stopping the app leaves the timers (inbound
-#    email, SLA checks, disk check), which open the database on their own. Every management
-#    command holds this lock shared, and so does a backup while it takes its snapshot, so having
-#    it alone means none is running and none can start.
-[ -e logs/maintenance.lock ] || : > logs/maintenance.lock
-exec 8<logs/maintenance.lock
-if ! flock -n 8; then
-    log "waiting for a background job to finish..."
-    flock -w 300 8 || fail "A backup or another background job is still running after 5 minutes. Try again when it has finished."
-fi
-
 # Whether to go back if it does not come up. Not when it was down already (that may be why it is
 # being restored), and never in a rollback, where what is live is what failed.
 WAS_UP=0
@@ -223,6 +227,18 @@ log "stopping murphys-bench..."
 STOPPED=1
 sudo "$SYSTEMCTL" stop murphys-bench || fail "The service could not be stopped."
 
+# 4) Nothing may have the database open from here until it is in place. Every part of MB holds this
+#    lock shared for as long as it runs (core/restore_swap.py), the web app included, so MB is
+#    stopped first, and then having it alone means nothing else is running and nothing can start.
+[ -e logs/maintenance.lock ] || : > logs/maintenance.lock
+exec 8<logs/maintenance.lock
+if ! flock -n 8; then
+    log "waiting for a background job to finish..."
+    flock -w 300 8 || fail "A backup or another background job is still running after 5 minutes. Try again when it has finished."
+fi
+JOBS=1
+
+
 #    Anything else that has the database open (a manage.py shell, a database browser) would go on
 #    using the old one by this name, and closing it can delete the new one's -wal file.
 for _ in 1 2 3 4 5 6; do
@@ -234,6 +250,9 @@ done
 
 # 5) Go live.
 swap swap || fail "The restored data could not be put in place."
+# MB has to come through the door to be asked for its sign-in page.
+flock -u 8
+JOBS=2
 log "what was live is in $SAFE"
 if [ "$FROM_UPDATE" = 1 ]; then
     # The data from before the update is back and whole. Whatever happens now, it stays.
