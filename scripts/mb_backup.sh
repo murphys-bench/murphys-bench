@@ -206,7 +206,9 @@ unsure_of() {
     local line
     while read -r line; do
         [ -n "$line" ] || continue
-        if [ "${line#gone }" != "$line" ] && printf '%s\n' "$2" | grep -qxF -- "$line"; then continue; fi
+        # Not through a pipe: grep stops at its first match, and under pipefail the writer's SIGPIPE
+        # would make a match look like none.
+        if [ "${line#gone }" != "$line" ] && grep -qxF -- "$line" <<< "$2"; then continue; fi
         echo "$line"
     done <<< "$1"
 }
