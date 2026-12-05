@@ -25318,9 +25318,10 @@ def _swap_state(root):
 @pytest.fixture
 def small_swaps(monkeypatch):
     """_swap_folder's files are a word each, the database included: these tests are about the renames,
-    so the check that a prepared database is whole passes them."""
+    so the check that a prepared database is whole passes them, and its contents read the same."""
     from core import restore
     monkeypatch.setattr(restore, '_whole_database', lambda path: True)
+    monkeypatch.setattr(restore, '_contents', lambda app: 'the same')
 
 
 def _swap_record(root, kind):
@@ -26011,3 +26012,16 @@ def test_an_update_undo_finished_by_mb_itself_is_checked_by_the_next_job(server)
     status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
     assert restore.read(server.app) is None and status['state'] == 'succeeded', status
     assert 'before the update is back' in status['message']
+
+
+def test_restored_data_that_cannot_be_read_is_kept_not_put_back(server, monkeypatch):
+    """CodeRabbit on #128: with the database unreadable at either moment, both readings were None, they
+    matched, and the data was put back without knowing whether anyone had worked in it."""
+    from core import restore
+    _left_at(server, 'in-place')
+    monkeypatch.setattr(restore, '_service', lambda verb: True)
+    monkeypatch.setattr(restore, 'sign_in_page', lambda app: '500')
+    monkeypatch.setattr(restore.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(restore, '_contents', lambda app: None)
+    state, message = restore.recover_if_needed(server.app)
+    assert server.looks() == 'restored' and state == 'failed' and 'could not be read, so it was kept' in message

@@ -681,7 +681,12 @@ class _Finish:
                            'data is live.' if 'background job' in str(exc) else
                            f'{str(exc)[:1].lower()}{str(exc)[1:-1]}, so your data could not be put back. The restored data is live.')
                 return self.decide('keep', f'{why[:-1]}, and {because}')
-            if _contents(self.app) != self.rec.get('contents'):
+            now, then = _contents(self.app), self.rec.get('contents')
+            if now is None or then is None:
+                # Without both, there is no telling whether anyone worked in it: it stays (CodeRabbit on #128).
+                return self.decide('keep', f'{why[:-1]}, but whether the restored data was worked on could not be '
+                                           'read, so it was kept.')
+            if now != then:
                 return self.decide('keep', f'{why[:-1]}, but the restored data was already being worked on, so it '
                                            'was kept.')
             self.write(renaming_back=True)
