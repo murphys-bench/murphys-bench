@@ -11,6 +11,12 @@ from decouple import config, Csv
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# Before anything else: a restore that was cut off halfway has left a mix of two databases'
+# files, and this is the one door every process comes through before it opens one.
+from core.restore_swap import before_anything_opens_the_database  # noqa: E402
+
+before_anything_opens_the_database(BASE_DIR)
+
 # Environment and deployment mode
 ENVIRONMENT = config('ENVIRONMENT', default='development')
 # Production-safe default: DEBUG is OFF unless explicitly enabled. Local dev sets
@@ -98,6 +104,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'core.middleware.ShopTimeZoneMiddleware',
     'core.middleware.ContentSecurityPolicyMiddleware',
     'core.middleware.NegativePriceMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
@@ -169,6 +176,8 @@ AUTH_USER_MODEL = 'core.User'
 # Internationalization
 LANGUAGE_CODE = 'en-us'
 
+# Only where a shop STARTS. The zone in use is in the database, set in Settings > Company
+# (core/shop_time.py).
 TIME_ZONE = config('TIMEZONE', default='America/Los_Angeles')
 
 USE_I18N = True
@@ -196,6 +205,10 @@ PRIVATE_MEDIA_ROOT = BASE_DIR / 'protected'
 # at a temp file — otherwise a concurrent test run (or, on a box where the fetch timer
 # is enabled, the timer itself) steals the lock and the dedup test fails spuriously.
 INBOUND_FETCH_LOCK_PATH = BASE_DIR / 'inbound_fetch.lock'
+
+# Shared by every management command and by a backup's snapshot; scripts/restore.sh takes it
+# alone. The scripts use this same path. A setting only so the tests can point it elsewhere.
+MAINTENANCE_LOCK_PATH = BASE_DIR / 'logs' / 'maintenance.lock'
 
 # Default primary key field type
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'

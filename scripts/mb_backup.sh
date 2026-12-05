@@ -22,9 +22,12 @@ DB="$APP/db.sqlite3"
 STAGE="$APP/backups"
 LOG="$APP/logs/backup.log"
 STATUS="$APP/logs/backup-status.json"
-TS="$(date +%Y%m%d-%H%M%S)"
-SNAP="$STAGE/db-$TS.sqlite3"
-ARCHIVE="$STAGE/mb-backup-$TS.tar.gz"
+# The archive's name carries the server's offset from UTC (…-014500-0700). Without it, 1:45 AM
+# happens twice on the night the clocks go back and the second backup overwrites the first,
+# and changing the server's time zone makes every older name read wrong.
+NOW="$(date +%Y%m%d-%H%M%S%z)"
+TS="${NOW:0:15}"
+ARCHIVE="$STAGE/mb-backup-$NOW.tar.gz"
 
 # Arg parsing: --staging-only OUT (local rollback tarball) or --only CSV (dest subset).
 STAGING_ONLY=0
@@ -44,7 +47,7 @@ want(){ [ -z "$ONLY" ] || case "$ONLY" in *",$1,"*) return 0;; *) return 1;; esa
 # in the app (Settings → Maintenance → Backups), which renders backup-config.env
 # and .rclone.conf. This script is deliberately dumb — it just reads them.
 RCLONE_BIN="$APP/bin/rclone"
-RCLONE_CONF="$APP/.rclone.conf"
+RCLONE_CONF=""   # this run's own copy, made below
 
 # App-rendered config (Settings → Maintenance → Backups). Absent on an
 # un-configured box → sensible defaults (no destination → the run fails loud).
@@ -58,8 +61,6 @@ BACKUP_OFFSITE_ENABLED=0
 BACKUP_RCLONE_REMOTE=""
 BACKUP_OFFSITE_RETENTION_MODE="age"
 BACKUP_OFFSITE_RETENTION_VALUE=30
-# shellcheck disable=SC1090
-[ -f "$APP/backup-config.env" ] && . "$APP/backup-config.env"
 
 # healthchecks.io dead-man's-switch (set HEALTHCHECKS_URL in .env to enable; unset = no-op)
 HC_URL="$(grep -E '^HEALTHCHECKS_URL=' "$APP/.env" 2>/dev/null | cut -d= -f2- | tr -d '"' || true)"
@@ -89,10 +90,68 @@ with open(os.environ["STATUS_OUT"], "w") as f:
 PY
 }
 
-log(){ echo "$(date "+%F %T") $*" | tee -a "$LOG"; }
+# With the offset from UTC, so Settings can show the line in the shop's time.
+log(){ echo "$(date "+%F %T %z") $*" | tee -a "$LOG"; }
 fail(){ log "BACKUP FAILED: $*"; emit_status failed; hc_ping /fail; exit 1; }
 
 mkdir -p "$STAGE"
+
+# This run's own folder. An update's snapshot and a shipped backup can start in the same
+# second, and sharing one file name, each deleted the other's.
+find "$STAGE" -maxdepth 1 -name 'run-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true   # left by a killed run
+RUN="$(mktemp -d "$STAGE/run-XXXXXX")" || fail "could not create a work folder in $STAGE"
+trap 'rm -rf "$RUN"' EXIT
+
+# One shipped backup at a time. The schedule and "Back up now" are separate services, and
+# each run prunes the destination: two overlapping runs that each keep only their own
+# archive delete each other's, and both report success. Held from here to exit, pruning
+# included; the kernel lets go of it if this script dies. --staging-only ships and prunes
+# nothing, so an update never waits for a slow upload.
+if [ "$STAGING_ONLY" = "0" ]; then
+    command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux), so backups cannot be kept from overlapping"
+    exec 9>"$APP/logs/backup.lock"
+    if ! flock -n 9; then
+        log "another backup is running; waiting for it to finish"
+        flock -w 1200 9 || fail "another backup was still running after 20 minutes"
+    fi
+    # Never in the same second as the run it waited for.
+    sleep 1
+fi
+
+# Not while a restore is replacing the files being copied. Let go before the upload, which
+# can take far longer than a restore should wait.
+command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux)"
+[ -e "$APP/logs/maintenance.lock" ] || : > "$APP/logs/maintenance.lock"
+exec 8<"$APP/logs/maintenance.lock"
+flock -s -w 1200 8 || fail "a restore was still running after 20 minutes"
+# A restore that was cut off in the middle left a mix. Put it right before copying any of it.
+# Looked for with the lock held, and again after taking it again.
+while [ -e "$APP/logs/restore-swap.json" ]; do
+    flock -u 8
+    (cd "$APP" && venv/bin/python -m core.restore_swap recover) || fail "an earlier restore was cut off in the middle and could not be put right"
+    sleep 1
+    flock -s -w 1200 8 || fail "a restore was still running after 20 minutes"
+done
+
+# One copy of where backups go, for the whole run. The settings can be changed, or restored,
+# while a long upload is under way, and the old backups would then be cleared out of a place this
+# one never went to. Both files together, under the lock the app changes them with.
+[ -e "$APP/logs/backup-config.lock" ] || : > "$APP/logs/backup-config.lock"
+exec 6<"$APP/logs/backup-config.lock"
+flock -s -w 60 6 || fail "the backup settings were being changed for a whole minute"
+for file in backup-config.env .rclone.conf; do
+    if [ -f "$APP/$file" ]; then (umask 077; cp "$APP/$file" "$RUN/$file") || fail "could not copy $file"; fi
+done
+flock -u 6
+RCLONE_CONF="$RUN/.rclone.conf"
+# shellcheck disable=SC1091
+if [ -f "$RUN/backup-config.env" ]; then . "$RUN/backup-config.env"; fi
+
+# Named for when it is taken, not for when it started waiting.
+NOW="$(date +%Y%m%d-%H%M%S%z)"
+TS="${NOW:0:15}"
+if [ "$STAGING_ONLY" = "0" ]; then ARCHIVE="$STAGE/mb-backup-$NOW.tar.gz"; fi
+SNAP="$RUN/db-$TS.sqlite3"
 log "=== backup start $TS ==="
 
 # 1) Consistent online snapshot via Python stdlib (safe while app is live)
@@ -115,10 +174,22 @@ PY
 log "snapshot ok: $(du -h "$SNAP" | cut -f1)"
 
 # 2) Bundle snapshot + attachments + media + .env (turnkey restore)
-tar -czf "$ARCHIVE" \
+#    Only what it can hold. tar stores a link as a link, so a folder that is one, or files in it
+#    that are, would be missing from every backup, and nobody finds out until the restore.
+for d in protected media; do
+    if [ -L "$APP/$d" ]; then fail "$d/ is a link to $(readlink "$APP/$d"), so a backup would not hold what is in it. Make $d/ a real folder on this server's own disk."; fi
+    [ -d "$APP/$d" ] || fail "there is no $d/ folder to back up"
+    linked="$(find "$APP/$d" -type l 2>/dev/null | head -n 1 || true)"
+    [ -z "$linked" ] || fail "$linked is a link, so a backup would not hold what it points to. Put the file itself there."
+done
+if [ -L "$APP/.env" ]; then fail ".env is a link, so a backup would not hold it. Put the file itself there."; fi
+#    Built in this run's folder and moved into place whole, so a half-written archive is
+#    never offered as a restore.
+tar -czf "$RUN/archive.tar.gz" \
     -C "$APP" .env protected media \
-    -C "$STAGE" "db-$TS.sqlite3" || fail "tar failed"
-tar -tzf "$ARCHIVE" >/dev/null 2>&1 || fail "archive verify (tar -t) failed"
+    -C "$RUN" "db-$TS.sqlite3" || fail "tar failed"
+flock -u 8
+tar -tzf "$RUN/archive.tar.gz" >/dev/null 2>&1 || fail "archive verify (tar -t) failed"
 # Confirm the DB snapshot actually landed in the archive by name, rather than
 # guessing from total byte size -- a fixed size floor either false-positives
 # on a legitimately small/fresh install (near-empty DB compresses to a few
@@ -126,8 +197,10 @@ tar -tzf "$ARCHIVE" >/dev/null 2>&1 || fail "archive verify (tar -t) failed"
 # to well under the floor. The non-empty/integrity/table-count checks above
 # already prove the snapshot itself is sound; this proves it made it into
 # the tarball.
-tar -tzf "$ARCHIVE" | grep -qx "db-$TS.sqlite3" || fail "archive missing DB snapshot member"
-rm -f "$SNAP"
+tar -tzf "$RUN/archive.tar.gz" | grep -qx "db-$TS.sqlite3" || fail "archive missing DB snapshot member"
+# On the disk before it has its name: after a power cut, a name is no use without the contents.
+sync "$RUN/archive.tar.gz" 2>/dev/null || sync
+mv "$RUN/archive.tar.gz" "$ARCHIVE" || fail "could not move the archive to $ARCHIVE"
 ARCHIVE_SIZE="$(du -h "$ARCHIVE" | cut -f1)"
 log "archive ok: $ARCHIVE_SIZE ($ARCHIVE)"
 
@@ -143,25 +216,56 @@ fi
 #    At least one must be enabled, and the staged archive is deleted only after
 #    every enabled destination succeeds. A failure keeps the staged file and
 #    fails loud (never lose a run's data).
+# Which backups to delete: names on stdin, answers on stdout.
+#   to_prune count N JUST_MADE    all but JUST_MADE and the newest N-1 of the others
+#   to_prune age DAYS JUST_MADE   the ones taken more than DAYS days ago, never JUST_MADE
+# By the moment in the name, and only names MB makes: a copy someone renamed to keep is theirs.
+# A name without an offset is from an older version and goes by this server's clock.
+to_prune(){
+    "$APP/venv/bin/python" -c '
+import re, sys, time
+from datetime import datetime
+mode, value, just_made = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+found = []
+for name in sys.stdin.read().split("\n"):
+    m = re.fullmatch(r"mb-backup-(\d{8}-\d{6})([+-]\d{4})?\.tar\.gz", name)
+    if not m or name == just_made:
+        continue
+    try:
+        taken = datetime.strptime(m[1] + (m[2] or ""), "%Y%m%d-%H%M%S" + ("%z" if m[2] else ""))
+    except ValueError:
+        continue
+    found.append((taken.timestamp(), name))
+found.sort(reverse=True)
+if mode == "age":
+    old = [name for taken, name in found if taken < time.time() - max(value, 1) * 86400]
+else:
+    old = [name for taken, name in found[max(value, 1) - 1:]]
+print("\n".join(old))
+' "$@"
+}
+
 ship_and_prune(){  # $1=label $2=remote $3=mode $4=value
-    local label="$1" remote="$2" mode="$3" value="$4"
+    local label="$1" remote="$2" mode="$3" value="$4" names old name
     [ -n "$remote" ] || fail "$label enabled but no remote configured"
     [ -x "$RCLONE_BIN" ] || fail "$label enabled but rclone not found at $RCLONE_BIN"
     [ -f "$RCLONE_CONF" ] || fail "$label enabled but $RCLONE_CONF missing"
     "$RCLONE_BIN" --config "$RCLONE_CONF" copy "$ARCHIVE" "$remote" \
         && log "$label ok -> $remote" || fail "$label rclone copy failed"
-    if [ "$mode" = "age" ]; then
-        "$RCLONE_BIN" --config "$RCLONE_CONF" delete --min-age "${value}d" \
-            --include 'mb-backup-*.tar.gz' "$remote" 2>/dev/null || true
-    else
-        # Keep newest N: list newest-first, delete the rest.
-        "$RCLONE_BIN" --config "$RCLONE_CONF" lsf --files-only --include 'mb-backup-*.tar.gz' \
-            "$remote" 2>/dev/null | sort -r \
-            | tail -n +$((value+1)) \
-            | while read -r old; do
-                "$RCLONE_BIN" --config "$RCLONE_CONF" deletefile "$remote/$old" 2>/dev/null || true
-              done
+    # The backup is safe by now. Anything that goes wrong from here leaves extra copies, never
+    # too few, so it is said and does not fail the run.
+    if ! names="$("$RCLONE_BIN" --config "$RCLONE_CONF" lsf --files-only --include 'mb-backup-*.tar.gz' "$remote" 2>>"$LOG")" \
+        || ! old="$(printf '%s\n' "$names" | to_prune "$mode" "$value" "$(basename "$ARCHIVE")")"; then
+        log "WARNING: could not list the old $label backups, so none were cleared out"
+        return 0
     fi
+    # It has to be there before anything older goes.
+    grep -qxF "$(basename "$ARCHIVE")" <<< "$names" || fail "$label: the new backup is not at $remote after copying it there, so nothing old was cleared out"
+    while read -r name; do
+        [ -n "$name" ] || continue
+        "$RCLONE_BIN" --config "$RCLONE_CONF" deletefile "$remote/$name" 2>>"$LOG" \
+            || log "WARNING: could not delete the old $label backup $name"
+    done <<< "$old"
 }
 
 DESTS=()

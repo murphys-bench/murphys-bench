@@ -9,6 +9,7 @@ Run with:  venv/bin/python -m pytest
 import json
 import logging
 import re
+from datetime import datetime, tzinfo
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -20,6 +21,55 @@ from core.models import (
 )
 
 User = get_user_model()
+
+
+def _venv_in(folder):
+    """The scripts run venv/bin/python. Give them the interpreter these tests run on: CI installs into
+    one that is no venv of this checkout, and every test that looked for that was skipped there."""
+    import shlex
+    import sys
+    python = folder / 'venv' / 'bin' / 'python'
+    python.parent.mkdir(parents=True)
+    python.write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o755)
+
+
+def _line_within(stream, text, seconds):
+    """Whether a line holding `text` comes out of `stream` within `seconds`, without hanging if not."""
+    import queue
+    import threading
+    import time
+    lines = queue.Queue()
+    threading.Thread(target=lambda: [lines.put(line) for line in stream], daemon=True).start()
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            if text in lines.get(timeout=max(0.01, end - time.monotonic())):
+                return True
+        except queue.Empty:
+            return False
+
+
+def _flock_on_path(tmp_path):
+    """Linux has flock; a Mac running the tests doesn't. This one takes the same locks."""
+    import os
+    import shlex
+    import shutil
+    import sys
+    if shutil.which('flock'):
+        return os.environ['PATH']
+    folder = tmp_path / 'shim'
+    folder.mkdir(exist_ok=True)
+    (folder / 'flock.py').write_text(
+        'import fcntl, sys, time\nargs = sys.argv[1:]\nfd = int(args[-1])\n'
+        'if "-u" in args:\n    fcntl.flock(fd, fcntl.LOCK_UN)\n    sys.exit(0)\n'
+        'kind = fcntl.LOCK_SH if "-s" in args else fcntl.LOCK_EX\n'
+        'end = time.time() + (float(args[args.index("-w") + 1]) if "-w" in args else 0)\n'
+        'while True:\n    try:\n        fcntl.flock(fd, kind | fcntl.LOCK_NB)\n        sys.exit(0)\n'
+        '    except OSError:\n        if time.time() >= end:\n            sys.exit(1)\n        time.sleep(0.05)\n')
+    (folder / 'flock').write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} {shlex.quote(str(folder / "flock.py"))} "$@"\n')
+    (folder / 'flock').chmod(0o755)
+    return f'{folder}:{os.environ["PATH"]}'
 
 
 @pytest.fixture
@@ -9338,6 +9388,11 @@ def test_obscure_password_is_not_plaintext():
     from core import backup_ops
     obscured = backup_ops._obscure(backup_ops.rclone_bin(), 'nassecret')
     assert obscured and obscured != 'nassecret'
+    import subprocess
+    for password in ('-starts with a dash', 'quotes \'" and $signs', 'ünïcode'):
+        stored = backup_ops._obscure(backup_ops.rclone_bin(), password)
+        back = subprocess.run([backup_ops.rclone_bin(), 'reveal', '--', stored], capture_output=True, text=True)
+        assert back.stdout.rstrip('\n') == password
 
 
 def test_obscure_raises_on_rclone_failure(monkeypatch):
@@ -9354,6 +9409,28 @@ def test_obscure_raises_on_rclone_failure(monkeypatch):
     monkeypatch.setattr(backup_ops.subprocess, 'run', lambda *a, **k: _FakeResult())
     with pytest.raises(backup_ops.BackupConfigError):
         backup_ops._obscure(backup_ops.rclone_bin(), 'nassecret')
+
+
+@pytest.mark.parametrize('script, says', [
+    ('echo "unknown flag in $*: $(cat)" >&2; exit 1', 'exit 1'), ('sleep 30', 'did not answer'), (None, 'could not be run')])
+def test_a_backup_password_is_never_in_an_error_or_a_command(tmp_path, monkeypatch, script, says):
+    """It was an argument to rclone, and a timeout's message repeats the whole command."""
+    import subprocess
+    from core import backup_ops
+    seen, real_run = [], subprocess.run
+
+    def run(args, **kwargs):
+        seen.append(args)
+        return real_run(args, **{**kwargs, 'timeout': 0.5})
+    monkeypatch.setattr(backup_ops.subprocess, 'run', run)
+    rclone = tmp_path / 'rclone'
+    if script:
+        rclone.write_text(f'#!/bin/bash\n{script}\n')
+        rclone.chmod(0o755)
+    with pytest.raises(backup_ops.BackupConfigError, match=says) as caught:
+        backup_ops._obscure(rclone, '-known password')
+    assert 'known password' not in str(caught.value) and caught.value.__cause__ is None
+    assert 'known password' not in str(seen)
 
 
 @pytest.mark.django_db
@@ -9575,13 +9652,10 @@ def test_mb_backup_sh_staging_only_succeeds_on_near_empty_db(tmp_path):
     conn.close()
 
     repo_root = Path(__file__).resolve().parent.parent
-    venv_python = repo_root / "venv" / "bin" / "python"
-    if not venv_python.exists():
-        pytest.skip("no local venv to point the script's snapshot step at")
-    (app_dir / "venv").symlink_to(repo_root / "venv")
+    _venv_in(app_dir)
 
     out = tmp_path / "proof.tar.gz"
-    env = {**os.environ, "MB_BACKUP_APP": str(app_dir)}
+    env = {**os.environ, "MB_BACKUP_APP": str(app_dir), "PATH": _flock_on_path(tmp_path)}
     result = subprocess.run(
         ["bash", str(repo_root / "scripts" / "mb_backup.sh"), "--staging-only", str(out)],
         env=env, capture_output=True, text=True, timeout=30,
@@ -12134,10 +12208,7 @@ def test_restore_script_env_handling_is_automatic_and_safe():
     assert 'WITH_ENV=auto' in text
     assert '--keep-env' in text, 'no way to force keeping the live .env'
     # The auto branch must require BOTH "no live .env" and "archive has one".
-    assert '[ ! -f "$APP/.env" ] && [ -f "$WORK/.env" ]' in text
-    # And it must actually verify the key rather than telling the user to watch
-    # for garbled credentials.
-    assert 'ENCRYPTED DATA WILL NOT DECRYPT' in text
+    assert '[ ! -f "$APP/.env" ] && [ -f "$NEW/.env" ]' in text
 
 
 def test_restore_units_are_templates_and_registered():
@@ -12180,7 +12251,7 @@ def test_run_restore_wrapper_revalidates_the_archive_name():
     from pathlib import Path
     sh = Path(__file__).resolve().parent.parent / 'scripts' / 'run_restore.sh'
     text = sh.read_text()
-    assert '^(mb-backup|preupdate)-[0-9]{8}-[0-9]{6}\\.tar\\.gz$' in text
+    assert '^(mb-backup|preupdate)-[0-9]{8}-[0-9]{6}([+-][0-9]{4})?\\.tar\\.gz$' in text
     assert 'RESTORE_YES=1' in text, 'the wrapper would hang on the interactive prompt'
 
 
@@ -22988,4 +23059,2169 @@ def test_grouped_alert_keeps_a_reference_that_starts_another(monkeypatch, admin_
     assert 'Mailbox reference: imap:INBOX:100\n' in description
     assert 'The server did not return the message.' in description
     assert 'Also failing: imap:INBOX:10 (TimeoutError: timed out)' in description
+
+
+
+# ── The shop's own dates and time zone ──────────────────────────────────────
+#
+# MB asked "what is today?" in UTC. From 4 PM Pacific (5 PM in summer) UTC is already
+# on tomorrow, so an evening payment was recorded on the next day, and on the last
+# evening of a month in the next month. The zone was also one line in .env that no
+# screen showed. These run the clock at 6:30 PM Pacific, when the two disagree.
+
+@pytest.fixture
+def at(monkeypatch):
+    """at('2026-12-04T02:30') sets the clock, in UTC, for the rest of the test."""
+    from datetime import datetime, timezone as dt_timezone
+
+    def _set(utc):
+        stamp = datetime.fromisoformat(utc).replace(tzinfo=dt_timezone.utc)
+        monkeypatch.setattr('django.utils.timezone.now', lambda: stamp)
+        return stamp
+    return _set
+
+
+@pytest.fixture
+def pacific(settings):
+    """An install whose .env says Pacific, whatever the machine running the tests says."""
+    settings.TIME_ZONE = 'America/Los_Angeles'
+
+
+def _pick_zone(name):
+    site = SiteSettings.get()
+    site.time_zone = name
+    site.save()
+
+
+def _zone_post(client, zone):
+    return client.post(reverse('core:settings'), {'tab': 'time_zone', 'time_zone-time_zone': zone})
+
+
+def _company_post(client, **extra):
+    return client.post(reverse('core:settings'), {
+        'tab': 'company', 'company-company_name': 'Acme Repair', **extra})
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('status, field', [('paid', 'paid_date'), ('invoiced', 'invoiced_date')])
+def test_evening_billing_is_dated_today_not_tomorrow(
+        client, admin_user, client_obj, at, pacific, status, field):
+    from datetime import date
+    from decimal import Decimal
+    at('2026-12-04T02:30')                       # Dec 3, 6:30 PM in the shop
+    wo = WorkOrder.objects.create(client=client_obj)
+    _POSInvoice.objects.filter(work_order=wo).update(amount=Decimal('75.00'))
+    client.force_login(admin_user)
+    client.post(reverse('core:wo_billing_update', args=[wo.pk]), {'billing_status': status})
+    assert getattr(_POSInvoice.objects.get(work_order=wo), field) == date(2026, 12, 3)
+
+
+@pytest.mark.django_db
+def test_evening_payment_lands_on_today_in_reports(client, admin_user, client_obj, at, pacific):
+    from decimal import Decimal
+    at('2026-12-04T02:30')
+    wo = WorkOrder.objects.create(client=client_obj)
+    _POSInvoice.objects.filter(work_order=wo).update(amount=Decimal('75.00'))
+    client.force_login(admin_user)
+    client.post(reverse('core:wo_billing_update', args=[wo.pk]), {'billing_status': 'paid'})
+    resp = client.get(reverse('core:reports'), {
+        'start_date': '2026-12-03', 'end_date': '2026-12-03', 'granularity': 'day'})
+    assert resp.context['revenue_by_period'] == [('2026-12-03', Decimal('75.00'))]
+
+
+@pytest.mark.django_db
+def test_last_evening_of_the_month_counts_in_that_month(client, admin_user, client_obj, at, pacific):
+    from decimal import Decimal
+    paid = at('2026-12-01T02:30')                # Nov 30, 6:30 PM in the shop
+    sale = Sale.objects.create(client=client_obj, status='completed',
+                               amount=Decimal('25.00'), payment_method='cash')
+    Sale.objects.filter(pk=sale.pk).update(paid_at=paid)
+    client.force_login(admin_user)
+    november = {'start_date': '2026-11-01', 'end_date': '2026-11-30'}
+    resp = client.get(reverse('core:reports'), november)
+    assert resp.context['revenue_by_period'] == [('2026-11', Decimal('25.00'))]
+    export = client.get(reverse('core:reports_csv', args=['counter_sales']), november).content.decode()
+    assert '2026-11-30' in export and '2026-12-01' not in export
+
+
+@pytest.mark.django_db
+def test_mileage_forms_start_on_the_shops_day(client, admin_user, client_obj, at, pacific):
+    from datetime import date
+    at('2026-12-04T02:30')
+    wo = WorkOrder.objects.create(client=client_obj)
+    client.force_login(admin_user)
+    for url in (reverse('core:mileage_create'), reverse('core:wo_mileage_create', args=[wo.pk])):
+        assert client.get(url).context['form'].initial['trip_date'] == date(2026, 12, 3), url
+
+
+@pytest.mark.django_db
+def test_work_order_days_are_counted_in_shop_days(client, admin_user, client_obj, at, pacific):
+    opened = at('2026-12-03T02:30')              # Dec 2, 6:30 PM
+    wo = WorkOrder.objects.create(client=client_obj)
+    WorkOrder.objects.filter(pk=wo.pk).update(created_at=opened)
+    at('2026-12-03T17:00')                       # Dec 3, 9 AM
+    client.force_login(admin_user)
+    assert client.get(reverse('core:work_order_detail', args=[wo.pk])).context['days_open'] == 1
+
+    closed = at('2026-12-04T02:30')              # Dec 3, 6:30 PM
+    WorkOrder.objects.filter(pk=wo.pk).update(completed_date=closed, status='completed')
+    client.force_login(admin_user)               # 9 hours on, the first session has expired
+    assert client.get(reverse('core:work_order_detail', args=[wo.pk])).context['days_open'] == 1
+    export = client.get(reverse('core:client_invoice_export', args=[client_obj.pk])).content.decode()
+    assert '2026-12-02' in export and '2026-12-03' in export and '2026-12-04' not in export
+
+
+@pytest.mark.django_db
+def test_the_zone_picked_in_settings_beats_the_one_in_env(client, admin_user, at, pacific):
+    from datetime import date
+    at('2026-12-04T02:30')                       # Dec 3 in Los Angeles, Dec 4 in Tokyo
+    client.force_login(admin_user)
+    reports = reverse('core:reports')
+    assert client.get(reports).context['end_date'] == date(2026, 12, 3)
+    _zone_post(client, 'Asia/Tokyo')
+    assert SiteSettings.get().time_zone == 'Asia/Tokyo'
+    # The next page, with no restart.
+    assert client.get(reports).context['end_date'] == date(2026, 12, 4)
+    assert client.get(reverse('core:mileage_create')).context['form'].initial['trip_date'] == date(2026, 12, 4)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('zone', ['America/Los_Angeles', 'America/Chicago', 'Etc/UTC', 'UTC'])
+def test_an_existing_shop_keeps_its_zone(client, admin_user, settings, zone):
+    """A shop starts on .env's zone, saved in MB, and saving the Company page for some
+    other reason (a new phone number) leaves it there."""
+    settings.TIME_ZONE = zone
+    client.force_login(admin_user)
+    assert SiteSettings.get().time_zone == zone
+    page = client.get(reverse('core:settings') + '?tab=company')
+    field = page.context['forms']['time_zone']['time_zone']
+    assert field.value() == zone
+    assert f'<option value="{zone}" selected>' in str(field)
+    _company_post(client)
+    assert SiteSettings.get().time_zone == zone
+    assert _zone_post(client, zone).url.endswith('?tab=company')
+    assert SiteSettings.get().time_zone == zone
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('saved', ['America/Denver', 'Mars/Olympus'])
+def test_saving_the_company_page_never_touches_the_zone(client, admin_user, pacific, saved):
+    """Outside review, Dec 4: an old open page put back an earlier zone, and a zone this
+    server doesn't know was replaced by the stand-in, both on saving something else."""
+    client.force_login(admin_user)
+    SiteSettings.get()
+    SiteSettings.objects.update(time_zone=saved)
+    page = client.get(reverse('core:settings') + '?tab=company').content.decode()
+    assert ('does not know the saved time zone, Mars/Olympus' in page) == (saved == 'Mars/Olympus')
+    # What a page opened before the zone was changed would send.
+    _company_post(client, **{'company-time_zone': 'America/Los_Angeles'})
+    site = SiteSettings.get()
+    assert (site.company_name, site.time_zone) == ('Acme Repair', saved)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bad', ['Mars/Olympus', '../../etc/passwd', 'America'])
+def test_a_zone_that_does_not_exist_is_refused(client, admin_user, pacific, bad):
+    from django.core.exceptions import ValidationError
+    from core.shop_time import validate_time_zone
+    _pick_zone('America/Denver')
+    client.force_login(admin_user)
+    resp = _zone_post(client, bad)
+    assert resp.status_code == 200 and resp.context['active_tab'] == 'company'
+    assert resp.context['forms']['time_zone'].errors['time_zone']
+    assert 'is not one of the available choices' in resp.content.decode()
+    assert SiteSettings.get().time_zone == 'America/Denver'
+    with pytest.raises(ValidationError):         # the admin site takes typed text
+        validate_time_zone(bad)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bad', ['Mars/Olympus', '../../etc/passwd', 'America'])
+def test_a_saved_zone_the_server_lost_does_not_take_pages_down(client, admin_user, pacific, caplog, bad):
+    """A restore can bring a name this server's zone list doesn't have."""
+    from core import shop_time
+    shop_time._warn_unknown.cache_clear()
+    SiteSettings.get()
+    SiteSettings.objects.update(time_zone=bad)
+    client.force_login(admin_user)
+    with caplog.at_level(logging.ERROR, logger='core'):
+        for _ in range(2):
+            page = client.get(reverse('core:settings') + '?tab=company')
+            assert page.status_code == 200
+    assert page.context['forms']['time_zone']['time_zone'].value() == 'America/Los_Angeles'
+    assert len([r for r in caplog.records if bad in r.getMessage()]) == 1, 'said once, not per page'
+
+
+@pytest.mark.django_db
+def test_the_shops_zone_ends_with_the_request(rf, pacific):
+    from django.utils import timezone
+    from core.middleware import ShopTimeZoneMiddleware
+    _pick_zone('Asia/Tokyo')
+    before, seen = timezone.get_current_timezone_name(), []
+
+    def broken_view(request):
+        seen.append(str(timezone.get_current_timezone()))
+        raise RuntimeError('boom')
+    with pytest.raises(RuntimeError):
+        ShopTimeZoneMiddleware(broken_view)(rf.get('/'))
+    assert seen == ['Asia/Tokyo']
+    assert timezone.get_current_timezone_name() == before
+
+
+def test_every_command_runs_on_the_shops_clock():
+    """Commands never pass through middleware, and the timers run several all day."""
+    from django.core.management import load_command_class
+    from core.management.base import ShopTimeCommand
+    folder = _repo_root() / 'core' / 'management' / 'commands'
+    names = sorted(p.stem for p in folder.glob('*.py') if p.stem != '__init__')
+    assert 'fetch_inbound_email' in names
+    no_clock_needed = {'dump_schema'}            # prints the models; never opens the database
+    off = [n for n in names if n not in no_clock_needed
+           and not isinstance(load_command_class('core', n), ShopTimeCommand)]
+    assert off == []
+
+
+@pytest.mark.django_db
+def test_a_timer_job_prints_the_time_in_the_shops_zone(at, pacific):
+    from io import StringIO
+    from django.core.management import call_command
+    at('2026-12-04T02:30')
+    out = StringIO()
+    call_command('check_sla_overdue', stdout=out)
+    assert '2026-12-03 18:30' in out.getvalue()
+    _pick_zone('Asia/Tokyo')
+    out = StringIO()
+    call_command('check_sla_overdue', stdout=out)
+    assert '2026-12-04 11:30' in out.getvalue()
+
+
+@pytest.mark.django_db
+def test_backup_times_are_read_on_the_servers_clock(monkeypatch):
+    """The backup script stamps file names with the server's clock. Picking another
+    zone in Settings must not move when a backup says it was taken."""
+    from datetime import datetime, timezone as dt_timezone
+    from zoneinfo import ZoneInfo
+    from django.utils import timezone
+    from core import restore_ops
+    monkeypatch.setattr('core.shop_time.server_timezone', lambda: ZoneInfo('America/New_York'))
+    for shop in ('America/Los_Angeles', 'Asia/Tokyo'):
+        with timezone.override(shop):
+            assert restore_ops.taken_at('mb-backup-20261203-020000.tar.gz') == \
+                datetime(2026, 12, 3, 7, 0, tzinfo=dt_timezone.utc)
+
+
+@pytest.mark.django_db
+def test_history_shows_the_shops_time(client, admin_user, client_obj, at, pacific):
+    """The change log keeps times as UTC text, and History printed that text as it was."""
+    due = at('2026-12-04T02:30')
+    ticket = Ticket.objects.create(client=client_obj, subject='2026-12-04 02:30:00', description='D')
+    ticket.due_at = due
+    ticket.save()
+    wo = WorkOrder.objects.create(client=client_obj)
+    wo.completed_date = due
+    wo.save()
+    client.force_login(admin_user)
+    for url, key, field in ((reverse('core:ticket_detail', args=[ticket.pk]), 'ticket_audit', 'due_at'),
+                            (reverse('core:work_order_detail', args=[wo.pk]), 'wo_audit', 'completed_date')):
+        page = client.get(url)
+        changes = [c for item in page.context[key] for c in item['changes']]
+        assert 'Dec 3, 2026 6:30 PM' in [c['new'] for c in changes if c['field'] == field]
+        assert 'Dec 3, 2026 6:30 PM' in page.content.decode()
+        if key == 'ticket_audit':                # text that only looks like a time is left alone
+            assert '2026-12-04 02:30:00' in [c['new'] for c in changes if c['field'] == 'subject']
+    _pick_zone('Asia/Tokyo')
+    assert 'Dec 4, 2026 11:30 AM' in client.get(url).content.decode()
+
+
+@pytest.mark.parametrize('stored, shown', [
+    ('2026-12-04 02:30:00.512418', 'Dec 3, 2026 6:30 PM'),          # change log
+    ('2026-12-04T02:30:00.512418+00:00', 'Dec 3, 2026 6:30 PM'),    # status files
+    ('2026-07-04T02:30:00+00:00', 'Jul 3, 2026 7:30 PM'),           # daylight saving
+    ('None', 'None'), ('', ''), (None, None), ('yesterday', 'yesterday'),
+])
+def test_stored_times_read_on_the_shops_clock(pacific, stored, shown):
+    from core.shop_time import stored_time
+    assert stored_time(stored) == shown
+
+
+@pytest.mark.parametrize('name, key, state', [
+    ('backup', 'finished_at', 'succeeded'), ('backup', 'finished_at', 'failed'),
+    ('update', 'finished_at', 'succeeded'), ('update', 'finished_at', 'failed'),
+    ('restore', 'at', 'succeeded'), ('restore', 'at', 'failed'),
+])
+def test_maintenance_statuses_show_the_shops_time(pacific, name, key, state):
+    from django.template.loader import render_to_string
+    body = render_to_string(f'core/partials/{name}_status.html', {
+        f'{name}_status': {'state': state, key: '2026-12-04T02:30:00+00:00'}})
+    assert 'Dec 3, 2026 6:30 PM' in body and 'UTC' not in body
+
+
+@pytest.mark.django_db
+def test_the_data_export_is_in_the_shops_time(tmp_path, client_obj, at, pacific):
+    import csv
+    import io
+    import tarfile
+    from django.core.management import call_command
+    stamp = at('2026-12-04T02:30')
+    ticket = Ticket.objects.create(client=client_obj, subject='S', description='D')
+    Ticket.objects.filter(pk=ticket.pk).update(created_at=stamp, closed_at=None)
+    call_command('export_data', output=str(tmp_path), no_media=True, stdout=io.StringIO())
+    archive = next(tmp_path.glob('mb-export-*.tar.gz'))
+    assert archive.name == 'mb-export-20261203-183000-0800.tar.gz'
+    with tarfile.open(archive) as tar:
+        def read(name):
+            return tar.extractfile(f'mb-export-20261203-183000-0800/{name}').read().decode()
+        row = next(csv.DictReader(io.StringIO(read('csv/Ticket.csv'))))
+        readme = read('README.txt')
+        everything = ''.join(read(m.name.split('/', 1)[1]) for m in tar.getmembers() if m.name.endswith('.csv'))
+    assert (row['created_at'], row['closed_at']) == ('2026-12-03 18:30:00-08:00', '')
+    assert '+00:00' not in everything
+    assert 'America/Los_Angeles' in readme
+
+
+def test_server_clock_is_utc_when_the_server_names_no_zone(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta
+    from core import shop_time
+    broken = tmp_path / 'localtime'
+    for _ in range(2):                           # missing, then not a zone file
+        monkeypatch.setattr(shop_time, 'LOCALTIME', broken)
+        assert shop_time.server_timezone().utcoffset(datetime(2026, 12, 3)) == timedelta(0)
+        broken.write_text('not a zone file')
+
+
+def test_no_code_asks_for_the_date_in_london():
+    """timezone.localdate() is the only way to ask what day it is."""
+    pattern = re.compile(
+        r'now\(\)\.date\(\)|\bdate\.today\(\)|datetime\.now\(\)|datetime\.today\(\)'
+        r'|\b\w+_(?:at|date)\.date\(\)|\{timezone\.now\(\):|\{self\.\w+_at[:}]')
+    hits = []
+    for path in sorted((_repo_root() / 'core').rglob('*.py')):
+        if path.name in ('tests.py', 'shop_time.py', 'dump_schema.py') or 'migrations' in path.parts:
+            continue
+        hits += [f'{path.name}:{n}' for n, line in enumerate(path.read_text().splitlines(), 1)
+                 if pattern.search(line)]
+    assert hits == []
+
+
+def _installer(tmp_path, timedatectl, etc_timezone='', localtime='', noinput=1, typed='', sudo='return 0'):
+    """Run install.sh's own time zone functions against a pretend server."""
+    import subprocess
+    import sys
+    src = (_repo_root() / 'scripts' / 'install.sh').read_text()
+    functions = src[src.index('valid_timezone() {'):src.index('# 5) .env')]
+    (tmp_path / 'python').unlink(missing_ok=True)
+    (tmp_path / 'python').symlink_to(sys.executable)
+
+    def answers(value):
+        return f"printf '%s\\n' '{value}'" if value else 'return 1'
+    script = (
+        'set -euo pipefail\n' f'VENV={tmp_path}\nNOINPUT={noinput}\n'
+        'log() { echo "LOG $*"; }\n'
+        f'timedatectl() {{ {answers(timedatectl)}; }}\n'
+        # The menu is a heredoc through cat, so only /etc/timezone is pretend.
+        f'cat() {{ if [ "${{1:-}}" = /etc/timezone ]; then {answers(etc_timezone)}; else command cat "$@"; fi; }}\n'
+        f'readlink() {{ {answers(localtime)}; }}\n'
+        f'sudo() {{ echo "SUDO $*"; {sudo}; }}\n'
+        + functions + 'choose_timezone\nset_server_clock\necho "TIMEZONE=${SHOP_TZ}"\n')
+    run = subprocess.run(['bash', '-c', script], input=typed, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    return run.stdout
+
+
+@pytest.mark.parametrize('timedatectl, etc_timezone, localtime, expected', [
+    ('America/Chicago', 'America/Denver', '', 'America/Chicago'),
+    ('', 'America/Denver', '', 'America/Denver'),                       # no systemd
+    ('n/a', '', '/usr/share/zoneinfo/Europe/Paris', 'Europe/Paris'),    # an unusable answer
+    ('', '', '', 'UTC'),                                                # nothing to go on
+    ('n/a', 'America', '/etc/localtime', 'UTC'),                        # nothing usable
+])
+def test_unattended_install_keeps_the_servers_zone(tmp_path, timedatectl, etc_timezone, localtime, expected):
+    """Every new install used to be written as Pacific."""
+    out = _installer(tmp_path, timedatectl, etc_timezone, localtime)
+    assert out == f'TIMEZONE={expected}\n', 'no question, and the clock is left alone'
+    src = (_repo_root() / 'scripts' / 'install.sh').read_text()
+    assert '\nTIMEZONE=${SHOP_TZ}\n' in src and 'TIMEZONE=America' not in src
+
+
+@pytest.mark.parametrize('typed, expected', [
+    ('5\n', 'America/Los_Angeles'), ('4\n', 'America/Phoenix'), ('Europe/London\n', 'Europe/London'),
+    ('\n', 'Etc/UTC'), ('', 'Etc/UTC'),                                 # Enter; stdin closed
+    ('Pacific\n8\nAmerica\n1\n', 'America/New_York'),                  # three bad answers first
+])
+def test_installer_asks_and_sets_the_servers_clock(tmp_path, typed, expected):
+    out = _installer(tmp_path, 'Etc/UTC', noinput=0, typed=typed)
+    assert out.endswith(f'TIMEZONE={expected}\n')
+    assert out.count('is not a time zone this server knows') == max(typed.count('\n') - 1, 0)
+    changed = f'SUDO timedatectl set-timezone {expected}\n' in out
+    assert changed == (expected != 'Etc/UTC')
+
+
+def test_install_goes_on_when_the_clock_cannot_be_set(tmp_path):
+    out = _installer(tmp_path, 'Etc/UTC', noinput=0, typed='5\n', sudo='return 1')
+    assert 'WARNING' in out and 'sudo timedatectl set-timezone America/Los_Angeles' in out
+    assert out.endswith('TIMEZONE=America/Los_Angeles\n')
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_update_copies_an_existing_shops_zone_into_mb(settings):
+    from django.db import connection
+    from django.db.migrations.executor import MigrationExecutor
+    before, after = ('core', '0122_inbound_retry_copy'), ('core', '0123_shop_time_zone')
+    settings.TIME_ZONE = 'America/Denver'
+    try:
+        executor = MigrationExecutor(connection)
+        executor.migrate([before])
+        old = executor.loader.project_state([before]).apps.get_model('core', 'SiteSettings')
+        old.objects.update_or_create(pk=1, defaults={'company_name': 'Acme Repair'})
+    finally:
+        executor = MigrationExecutor(connection)
+        executor.migrate([after])
+    settings.TIME_ZONE = 'UTC'                   # later, or on another server: .env no longer counts
+    site = SiteSettings.get()
+    assert (site.company_name, site.time_zone) == ('Acme Repair', 'America/Denver')
+
+
+@pytest.mark.django_db
+def test_the_logs_follow_the_zone_set_in_mb(client, admin_user, pacific):
+    """The app log and gunicorn's log stamp their lines with the process clock."""
+    import time
+    from io import StringIO
+    from django.core.management import call_command
+    _pick_zone('Asia/Tokyo')
+    client.get(reverse('core:settings'))
+    assert time.strftime('%z') == '+0900'
+    record = logging.LogRecord('core', logging.INFO, '', 0, 'x', None, None)
+    record.created = 1796351400.0                # 2026-12-04 02:30 UTC
+    assert logging.Formatter('{asctime}', style='{').format(record).startswith('2026-12-04 11:30:00')
+    _pick_zone('America/Los_Angeles')
+    call_command('check_sla_overdue', stdout=StringIO())
+    assert logging.Formatter('{asctime}', style='{').format(record).startswith('2026-12-03 18:30:00')
+
+
+class _LateToDaylightSaving(tzinfo):
+    """Los Angeles, except that it changes its clocks 3 hours later, as Beirut does against
+    Athens. A check once a week, or once a day, never lands in those hours."""
+
+    def utcoffset(self, dt):
+        from datetime import timedelta
+        local = dt.replace(tzinfo=None)
+        return timedelta(hours=-7 if datetime(2027, 3, 14, 6) <= local < datetime(2027, 11, 7, 2) else -8)
+
+    def dst(self, dt):
+        return None
+
+    def tzname(self, dt):
+        return 'PT'
+
+    def fromutc(self, dt):
+        from datetime import timedelta
+        late = datetime(2027, 3, 14, 13) <= dt.replace(tzinfo=None) < datetime(2027, 11, 7, 9)
+        return dt + timedelta(hours=-7 if late else -8)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('shop, server, warns', [
+    ('America/Los_Angeles', 'America/Los_Angeles', False),
+    ('America/Los_Angeles', 'America/Tijuana', False),    # another name, the same hours
+    ('America/Los_Angeles', 'Etc/UTC', True),
+    ('America/Denver', 'America/Phoenix', True),            # the same only in winter
+    ('America/Los_Angeles', 'late to daylight saving', True),
+])
+def test_settings_warns_when_the_server_is_on_other_time(
+        client, admin_user, monkeypatch, at, pacific, shop, server, warns):
+    from zoneinfo import ZoneInfo
+    at('2026-12-04T02:30')
+    _pick_zone(shop)
+    zone = _LateToDaylightSaving() if ' ' in server else ZoneInfo(server)
+    monkeypatch.setattr('core.shop_time.server_timezone', lambda: zone)
+    client.force_login(admin_user)
+    for tab in ('company', 'maintenance'):
+        body = client.get(reverse('core:settings') + f'?tab={tab}').content.decode()
+        assert (f'sudo timedatectl set-timezone {shop}' in body) == warns, tab
+    if server == 'Etc/UTC':
+        assert "It reads 2:30 AM UTC. Your shop's time is 6:30 PM." in body
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('utc, day', [
+    ('2026-12-04T07:59:59.500000', '2026-12-03'), ('2026-12-04T07:59:59.999999', '2026-12-03'),
+    ('2026-12-04T08:00:00', '2026-12-04'), ('2026-12-03T08:00:00', '2026-12-03'),
+])
+def test_the_last_second_of_the_day_is_in_reports(client, admin_user, client_obj, at, pacific, utc, day):
+    """The range stopped at 23:59:59, so a sale in the second after it was on no day at all."""
+    from decimal import Decimal
+    paid = at(utc)
+    sale = Sale.objects.create(client=client_obj, status='completed',
+                               amount=Decimal('25.00'), payment_method='cash')
+    Sale.objects.filter(pk=sale.pk).update(paid_at=paid)
+    client.force_login(admin_user)
+    for d in ('2026-12-02', '2026-12-03', '2026-12-04'):
+        q, here = {'start_date': d, 'end_date': d}, d == day
+        assert (client.get(reverse('core:reports'), q).context['counter_sales_total'] == 25) == here
+        export = client.get(reverse('core:reports_csv', args=['counter_sales']), q).content.decode()
+        assert (sale.sale_number in export) == here
+
+
+def test_a_shop_day_is_whole_on_the_days_the_clocks_change():
+    from datetime import date, timedelta
+    from django.utils import timezone
+    from core.shop_time import day_end, day_start
+    for zone, day, hours in (('America/Los_Angeles', date(2026, 12, 3), 24),
+                             ('America/Los_Angeles', date(2026, 11, 1), 25),
+                             ('America/Los_Angeles', date(2027, 3, 14), 23),
+                             ('Atlantic/Azores', date(2026, 10, 25), 25),      # midnight happens twice
+                             ('America/Santiago', date(2026, 9, 6), 23)):      # midnight is skipped
+        with timezone.override(zone):
+            assert day_end(day) + timedelta(microseconds=1) == day_start(day + timedelta(days=1))
+            length = day_end(day).timestamp() - day_start(day).timestamp()
+            assert round(length / 3600) == hours, (zone, day)
+
+
+@pytest.mark.django_db
+def test_admin_records_show_the_shops_time(client, admin_user, client_obj, at, pacific):
+    from auditlog.models import LogEntry
+    from django.utils import timezone
+    from core.models import CredentialAccessLog, DeviceCredentialAccessLog, MFAResetLog, OrgCredential
+    stamp = at('2026-12-04T02:30')
+    wo = WorkOrder.objects.create(client=client_obj)
+    wo.completed_date = stamp
+    wo.save()
+    entry = next(e for e in LogEntry.objects.get_for_object(wo) if e.action == LogEntry.Action.UPDATE)
+    client.force_login(admin_user)
+    from django.contrib import admin
+    shown = admin.site._registry[LogEntry].msg(entry)
+    assert 'Dec 3, 2026 6:30 PM' in shown and '2026-12-04' not in shown
+    assert entry.changes['completed_date'][1].startswith('2026-12-04 02:30'), 'the record itself is untouched'
+    device = Device.objects.create(client=client_obj, name='PC')
+    records = [MFAResetLog(target=admin_user, created_at=stamp),
+               CredentialAccessLog(credential=OrgCredential(name='Router'), user=admin_user, accessed_at=stamp),
+               DeviceCredentialAccessLog(device=device, user=admin_user, accessed_at=stamp)]
+    with timezone.override('America/Los_Angeles'):
+        for record in records:
+            assert str(record).endswith('at 2026-12-03 18:30'), str(record)
+
+
+def test_the_restore_list_marks_names_that_do_not_say_whose_clock(tmp_path):
+    from unittest.mock import patch
+    from zoneinfo import ZoneInfo
+    from django.template.loader import render_to_string
+    from core import restore_ops
+    # The night the clocks go back: 1:50 daylight time comes before 1:10 standard time.
+    names = ['mb-backup-20261101-015000-0700.tar.gz', 'mb-backup-20261101-011000-0800.tar.gz',
+             'mb-backup-20261101-015000.tar.gz.part', 'preupdate-20261030-120000.tar.gz']
+    for name in names:
+        (tmp_path / name).write_text('x')
+    with patch.object(restore_ops, 'backups_dir', lambda: tmp_path), \
+            patch.object(restore_ops, '_list_remote', lambda site, source: ([], '')), \
+            patch('core.shop_time.server_timezone', lambda: ZoneInfo('America/Los_Angeles')):
+        archives, _ = restore_ops.list_archives(None)
+    assert [a['name'] for a in archives] == [names[1], names[0], names[3]]
+    assert [a['has_offset'] for a in archives] == [True, True, False]
+    assert [a['taken_at'].timestamp() for a in archives[:2]] == [1793524200.0, 1793523000.0]
+
+    def page(rows):
+        return render_to_string('core/partials/restore_archives.html', {
+            'archives': rows, 'old_names': any(not a['has_offset'] for a in rows)})
+    assert 'Backups marked *' in page(archives) and page(archives).count('* <span') == 1
+    assert '*' not in re.sub(r'<[^>]+>', '', page(archives[:2]))
+
+
+def test_two_backups_at_once_leave_the_newest_one(tmp_path):
+    """Outside review, Dec 4: the schedule and "Back up now" overlapped, each kept only its
+    own archive, both reported success, and the destination was left empty."""
+    import os
+    import sqlite3
+    import subprocess
+    repo = _repo_root()
+    app, share = tmp_path / 'app', tmp_path / 'share'
+    for folder in ('protected', 'media', 'logs', 'backups', 'bin'):
+        (app / folder).mkdir(parents=True)
+    share.mkdir()
+    (app / '.env').write_text('FIELD_ENCRYPTION_KEY=test\n')
+    (app / '.rclone.conf').write_text('')
+    (app / 'logs' / 'backup.log').write_text('')
+    _venv_in(app)
+    con = sqlite3.connect(app / 'db.sqlite3')
+    for i in range(55):
+        con.execute(f'CREATE TABLE t{i} (id INTEGER PRIMARY KEY)')
+    con.commit()
+    con.close()
+    (app / 'backup-config.env').write_text(
+        f'BACKUP_ONSITE_ENABLED=1\nBACKUP_ONSITE_RCLONE_REMOTE="{share}"\n'
+        'BACKUP_ONSITE_RETENTION_MODE=count\nBACKUP_ONSITE_RETENTION_VALUE=1\n')
+    (app / 'bin' / 'rclone').write_text(
+        '#!/usr/bin/env bash\nshift 2\ncase "$1" in\n copy) cp "$2" "$3"; sleep 2 ;;\n'
+        ' lsf) ls "${@: -1}"; sleep 1 ;;\n deletefile) rm -f "$2" ;;\nesac\n')
+    (app / 'bin' / 'rclone').chmod(0o755)
+    env = {**os.environ, 'MB_BACKUP_APP': str(app), 'PATH': _flock_on_path(tmp_path)}
+
+    def start():
+        return subprocess.Popen(['bash', str(repo / 'scripts' / 'mb_backup.sh')], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    import time
+    first = start()
+    end = time.time() + 30
+    while 'backup start' not in (app / 'logs' / 'backup.log').read_text() and time.time() < end:
+        time.sleep(0.05)                         # it has the lock by the time it says this
+    second = start()
+    out = [p.communicate(timeout=60)[0] for p in (first, second)]
+    assert (first.returncode, second.returncode) == (0, 0), out
+    assert 'another backup is running; waiting' in out[1]
+    assert len(list(share.iterdir())) == 1, out
+    kept = next(share.iterdir()).name
+    assert re.fullmatch(r'mb-backup-\d{8}-\d{6}[+-]\d{4}\.tar\.gz', kept)
+    assert f'backup start {kept[10:25]}' in out[1], 'the later one is the one kept'
+    assert not list((app / 'backups').glob('*')), 'nothing left staged'
+
+
+def _old_database(db, migration, env, body=''):
+    """A database file as an older version left it."""
+    import subprocess
+    import sys
+    made = subprocess.run([sys.executable, '-c', (
+        'import sys, os\nos.environ["DJANGO_SETTINGS_MODULE"] = "murphys_bench.settings"\n'
+        'from django.conf import settings\nsettings.DATABASES["default"]["NAME"] = sys.argv[1]\n'
+        'import django\ndjango.setup()\nfrom django.core.management import call_command\n'
+        'call_command("migrate", "core", sys.argv[2], verbosity=0)\n'
+        'from django.db import connection\n'
+        'from django.db.migrations.executor import MigrationExecutor\n'
+        'loader = MigrationExecutor(connection).loader\n'
+        'node = next(k for k in loader.disk_migrations if k[0] == "core" and k[1].startswith(sys.argv[2]))\n'
+        'get = loader.project_state([node]).apps.get_model\n' + body), str(db), migration],
+        cwd=_repo_root(), env=env, capture_output=True, text=True)
+    assert made.returncode == 0, made.stderr
+
+
+def _rows(db, sql):
+    import sqlite3
+    con = sqlite3.connect(db)
+    try:
+        return con.execute(sql).fetchall()
+    finally:
+        con.close()
+
+
+@pytest.mark.django_db
+def test_a_command_never_runs_during_a_restore(settings, monkeypatch):
+    import fcntl
+    import threading
+    import time
+    from io import StringIO
+    from django.core.management import CommandError, call_command
+    lock = open(settings.MAINTENANCE_LOCK_PATH, 'w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    monkeypatch.setattr('core.management.base.RESTORE_WAIT', 0.2)
+    with pytest.raises(CommandError, match='restore'):
+        call_command('check_sla_overdue', stdout=StringIO())
+    monkeypatch.setattr('core.management.base.RESTORE_WAIT', 30)
+    threading.Timer(1, lock.close).start()
+    began, out = time.monotonic(), StringIO()
+    call_command('check_sla_overdue', stdout=out)
+    assert time.monotonic() - began > 0.8 and '[SLA]' in out.getvalue()
+    # A lock it can't open is not a lock it can skip.
+    good = settings.MAINTENANCE_LOCK_PATH
+    settings.MAINTENANCE_LOCK_PATH = good.parent / 'no such folder' / 'maintenance.lock'
+    with pytest.raises(CommandError, match='Not starting'):
+        call_command('check_sla_overdue', stdout=StringIO())
+    settings.MAINTENANCE_LOCK_PATH = good
+    # Two jobs at once are fine.
+    with open(settings.MAINTENANCE_LOCK_PATH) as other:
+        fcntl.flock(other, fcntl.LOCK_SH)
+        call_command('check_sla_overdue', stdout=StringIO())
+
+
+def test_an_update_and_a_backup_in_the_same_second_do_not_share_a_file(tmp_path):
+    import os
+    import sqlite3
+    import subprocess
+    import tarfile
+    repo, app = _repo_root(), tmp_path / 'app'
+    for folder in ('protected', 'media', 'logs', 'backups', 'stubs'):
+        (app / folder).mkdir(parents=True)
+    (app / '.env').write_text('FIELD_ENCRYPTION_KEY=test\n')
+    _venv_in(app)
+    con = sqlite3.connect(app / 'db.sqlite3')
+    for i in range(55):
+        con.execute(f'CREATE TABLE t{i} (id INTEGER PRIMARY KEY)')
+    con.commit()
+    con.close()
+    # The same moment for everyone, and a tar slow enough that the two overlap.
+    (app / 'stubs' / 'date').write_text(
+        '#!/bin/bash\ncase "$1" in +%Y%m%d-%H%M%S%z) echo 20261204-020000-0800 ;; *) /bin/date "$@" ;; esac\n')
+    (app / 'stubs' / 'tar').write_text('#!/bin/bash\nsleep 0.5\nexec /usr/bin/tar "$@"\n')
+    for stub in (app / 'stubs').iterdir():
+        stub.chmod(0o755)
+    env = {**os.environ, 'MB_BACKUP_APP': str(app), 'PATH': f'{app}/stubs:{_flock_on_path(tmp_path)}'}
+    outs = [tmp_path / 'one.tar.gz', tmp_path / 'two.tar.gz']
+    runs = [subprocess.Popen(['bash', str(repo / 'scripts' / 'mb_backup.sh'), '--staging-only', str(o)], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for o in outs]
+    said = [p.communicate(timeout=60)[0] for p in runs]
+    assert [p.returncode for p in runs] == [0, 0], said
+    for out in outs:
+        with tarfile.open(out) as tar:
+            assert 'db-20261204-020000.sqlite3' in tar.getnames()
+    assert not list((app / 'backups').iterdir()), 'the work folders are gone'
+
+
+@pytest.mark.django_db
+def test_every_settings_card_saves_only_its_own_fields(pacific):
+    """Outside review round 2, Dec 4: a Company save that began before the zone was changed,
+    and finished after, put the old zone back."""
+    from django import forms as django_forms
+    from core import forms
+    cards = [f for f in vars(forms).values() if isinstance(f, type) and issubclass(f, django_forms.ModelForm)
+             and getattr(getattr(f, '_meta', None), 'model', None) is SiteSettings]
+    assert len(cards) >= 12 and all(issubclass(f, forms.SiteSettingsForm) for f in cards)
+
+    _pick_zone('America/Chicago')
+    began_earlier = forms.CompanySettingsForm({'company-company_name': 'New name'}, instance=SiteSettings.get(),
+                                              prefix='company')
+    assert began_earlier.is_valid()
+    _pick_zone('Asia/Tokyo')
+    began_earlier.save()
+    site = SiteSettings.get()
+    assert (site.company_name, site.time_zone) == ('New name', 'Asia/Tokyo')
+
+
+@pytest.mark.django_db
+def test_the_outbound_card_still_saves_who_gets_new_ticket_emails(client, admin_user):
+    """The one settings field kept in a table of its own."""
+    from django.forms.models import model_to_dict
+    from core.forms import OutboundEmailSettingsForm
+    User.objects.filter(pk=admin_user.pk).update(email='owner@acme.example')
+    form = OutboundEmailSettingsForm(instance=SiteSettings.get(), prefix='outbound')
+    data = {f'outbound-{n}': v for n, v in model_to_dict(SiteSettings.get(), form._meta.fields).items()
+            if v not in (None, False, [])}
+    client.force_login(admin_user)
+    resp = client.post(reverse('core:settings'), {
+        **data, 'tab': 'outbound', 'outbound-notify_new_ticket': 'on', 'outbound-notify_new_ticket_users': [admin_user.pk]})
+    assert resp.status_code == 302, resp.context['forms']['outbound'].errors
+    site = SiteSettings.get()
+    assert site.notify_new_ticket and list(site.notify_new_ticket_users.all()) == [admin_user]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('zone', ['America/Los_Angeles', 'Asia/Tokyo', 'UTC'])
+@pytest.mark.parametrize('start, end', [
+    ('2026-01-01', '9999-12-31'), ('0001-01-01', '2026-12-31'), ('', '0001-01-01'), ('0001-01-01', '9999-12-31')])
+def test_reports_take_any_date_the_calendar_has(client, admin_user, client_obj, zone, start, end):
+    from django.utils import timezone
+    sale = Sale.objects.create(client=client_obj, status='completed', amount=25, payment_method='cash')
+    Sale.objects.filter(pk=sale.pk).update(paid_at=datetime(2026, 6, 1, 12, tzinfo=timezone.get_default_timezone()))
+    _pick_zone(zone)
+    client.force_login(admin_user)
+    q = {'start_date': start, 'end_date': end}
+    for domain in ('financial', 'tickets', 'workorders', 'metrics'):
+        page = client.get(reverse('core:reports'), {**q, 'domain': domain})
+        assert page.status_code == 200
+        assert (page.context['counter_sales_total'] == 25) == (end > '2026-06-01')
+    assert client.get(reverse('core:reports_csv', args=['counter_sales']), q).status_code == 200
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('server, shown', [('Etc/UTC', '2026-12-03 18:30:00'), ('America/Los_Angeles', '2026-12-04 02:30:00')])
+def test_the_logs_in_settings_are_in_the_shops_time(monkeypatch, pacific, server, shown):
+    """The scripts stamp them with the server's clock (review round 4)."""
+    from zoneinfo import ZoneInfo
+    from django.template.loader import render_to_string
+    from django.utils import timezone
+    SiteSettings.get()
+    monkeypatch.setattr('core.shop_time.server_timezone', lambda: ZoneInfo(server))
+    log = ('2026-12-04 02:30:00 === backup start 20261204-023000 ===\nintegrity=ok at 2026-12-04 02:30:00\n'
+           '2026-99-99 02:30:00 not a time')
+    with timezone.override('America/Los_Angeles'):
+        for name in ('backup', 'update'):
+            page = render_to_string(f'core/partials/{name}_status.html', {
+                f'{name}_status': {'state': 'failed', 'log_tail': log}})
+            assert f'{shown} === backup start' in page
+            assert 'integrity=ok at 2026-12-04 02:30:00' in page and '2026-99-99 02:30:00' in page
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('tab, lands', [
+    ('time_zone', 'company'), ('mileage', 'mileage'), ('//evil.example', 'company'), ('x&next=//evil.example', 'company')])
+def test_settings_sends_you_to_one_of_its_own_tabs(client, admin_user, tab, lands):
+    """CodeQL 44: the tab in the address is MB's own name for it, never the browser's text."""
+    client.force_login(admin_user)
+    resp = client.post(reverse('core:settings'), {'tab': tab, 'time_zone-time_zone': 'America/Denver'})
+    assert (resp.status_code, resp.url) == (302, f"{reverse('core:settings')}?tab={lands}")
+
+
+@pytest.mark.django_db
+def test_an_export_never_replaces_another(tmp_path, at, pacific):
+    """1:30 AM comes twice when the clocks go back, and the second export replaced the first."""
+    import io
+    from django.core.management import CommandError, call_command
+    SiteSettings.get()
+
+    def export():
+        call_command('export_data', output=str(tmp_path), no_media=True, stdout=io.StringIO())
+    for utc in ('2026-11-01T08:30', '2026-11-01T09:30'):
+        at(utc)
+        export()
+    names = ['mb-export-20261101-013000-0700.tar.gz', 'mb-export-20261101-013000-0800.tar.gz']
+    assert sorted(p.name for p in tmp_path.glob('mb-export-*')) == names
+    # The same moment again: refused, and what is there is left alone.
+    before = (tmp_path / names[1]).read_bytes()
+    with pytest.raises(CommandError, match='already there'):
+        export()
+    assert (tmp_path / names[1]).read_bytes() == before
+    assert sorted(p.name for p in tmp_path.glob('mb-export-*')) == names
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('server', ['America/New_York', 'America/Los_Angeles'])
+def test_a_log_line_from_the_hour_that_comes_twice(monkeypatch, pacific, server):
+    """Review of the split: the banner said 11:30 PM and the log line of the same update 10:30."""
+    from datetime import timezone as dt_timezone
+    from zoneinfo import ZoneInfo
+    from django.utils import timezone
+    from core.shop_time import server_log, stored_time
+    SiteSettings.get()
+    monkeypatch.setattr('core.shop_time.server_timezone', lambda: ZoneInfo(server))
+    with timezone.override('America/Los_Angeles'):
+        for hour in (5, 6, 8, 9, 10):
+            moment = datetime(2026, 11, 1, hour, 30, tzinfo=dt_timezone.utc)
+            line = f'{moment.astimezone(ZoneInfo(server)):%Y-%m-%d %H:%M:%S %z} update: DONE'
+            shown, local = server_log(line), timezone.localtime(moment)
+            twice = hour in (8, 9)                   # 1:30 AM Pacific, both times
+            assert shown == f'{local:%Y-%m-%d %H:%M:%S}' + (f' {local:%z}' if twice else '') + ' update: DONE'
+            assert stored_time(moment.isoformat()).split(' ', 3)[3] == datetime.strptime(shown[11:16], '%H:%M').strftime('%-I:%M %p')
+
+
+def test_the_scripts_write_the_offset_on_their_log_lines(tmp_path):
+    import os
+    import subprocess
+    for script in ('mb_backup', 'restore', 'update'):
+        line = next(x for x in (_repo_root() / 'scripts' / f'{script}.sh').read_text().split('\n')
+                    if re.match(r'log\(\) *\{', x))
+        log = tmp_path / f'{script} log'
+        run = subprocess.run(['bash', '-c', f'{line}\nlog hello'], env={**os.environ, 'LOG': str(log)},
+                             capture_output=True, text=True)
+        assert run.returncode == 0, run.stderr
+        assert re.match(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4} .*hello', run.stdout), (script, run.stdout)
+        if script == 'mb_backup':
+            assert run.stdout == log.read_text()
+
+
+# ── Restore ─────────────────────────────────────────────────────────────────
+
+def _prepare(work, db, bundled='', accept=False, with_env=False, env=None):
+    """scripts/restore_prepare.py on a copy of `db`. Returns (process, what it left in new/)."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+    shutil.rmtree(work, ignore_errors=True)
+    for name in ('protected', 'media'):
+        (work / 'new' / name).mkdir(parents=True)
+    shutil.copy(db, work / 'new' / 'db.sqlite3')
+    (work / 'new' / '.env').write_text(bundled)
+    run = subprocess.run([sys.executable, _repo_root() / 'scripts' / 'restore_prepare.py', work,
+                          str(int(with_env)), str(int(accept))], cwd=_repo_root(), env=env or dict(os.environ),
+                         capture_output=True, text=True)
+    return run, work / 'new'
+
+
+def test_a_backup_from_before_an_update_is_brought_up_to_date(tmp_path):
+    """Review round 1: the old database was swapped in under newer code as it was, and every
+    page, the login page included, was a 500."""
+    import os
+    import sqlite3
+    db, work = tmp_path / 'old.sqlite3', tmp_path / 'work'
+    env = {**os.environ, 'TIMEZONE': 'America/Los_Angeles'}
+    _old_database(db, '0122', env, 'get("core", "SiteSettings").objects.update_or_create(pk=1, '
+                                   'defaults={"company_name": "Acme Repair", "backup_offsite_enabled": True, '
+                                   '"backup_s3_bucket": "acme-backups"})\n')
+    run, new = _prepare(work, db, 'TIMEZONE=America/Denver\nSECRET_KEY=from-the-backup\n', env=env)
+    assert run.returncode == 0, run.stderr
+    # The zone the shop was backed up with, not the one this server is on.
+    assert _rows(new / 'db.sqlite3', 'SELECT company_name, time_zone FROM site_settings') == [
+        ('Acme Repair', 'America/Denver')]
+    # The schedule's files come from the restored settings, and live ones are not involved yet.
+    assert 'BACKUP_OFFSITE_ENABLED="1"' in (new / 'backup-config.env').read_text()
+    assert 'mbbackup:acme-backups' in (new / 'backup-config.env').read_text()
+    assert (new / '.rclone.conf').exists() and not (new / '.env').exists()
+    assert sorted(p.name for p in new.iterdir()) == ['.rclone.conf', 'backup-config.env', 'db.sqlite3', 'media', 'protected']
+
+    up_to_date = new / 'db.sqlite3'
+    shifted = tmp_path / 'newer.sqlite3'
+    shifted.write_bytes(up_to_date.read_bytes())
+    con = sqlite3.connect(shifted)
+    con.execute("INSERT INTO django_migrations (app, name, applied) VALUES ('core', '9999_future', '2030-01-01')")
+    con.commit()
+    con.close()
+    assert _prepare(work, shifted)[0].returncode != 0
+    assert 'Update first, then restore it' in (work / 'why').read_text()
+    (tmp_path / 'junk.sqlite3').write_text('not a database')
+    assert _prepare(work, tmp_path / 'junk.sqlite3')[0].returncode != 0
+    assert 'damaged' in (work / 'why').read_text()
+
+
+def test_backup_settings_that_cannot_be_put_in_place_are_said(server):
+    """The onsite password needs rclone, which a new server may not have yet."""
+    import tarfile
+    made = server.python('manage.py', 'shell', '-c', (
+        'from core.models import SiteSettings as S; s = S.get(); s.backup_onsite_enabled = True; s.backup_onsite_host = "nas"; '
+        's.backup_onsite_share = "s"; s.backup_onsite_username = "u"; s.backup_onsite_password = "p"; s.save()'))
+    assert made.returncode == 0, made.stderr
+    made = server.python('-c', 'import sqlite3; sqlite3.connect("db.sqlite3").execute("pragma wal_checkpoint(truncate)")')
+    with tarfile.open(server.archive, 'w:gz') as tar:
+        tar.add(server.app / 'db.sqlite3', 'db-20261203-020000.sqlite3')
+        for name in ('.env', 'protected', 'media'):
+            tar.add(server.app / name, name)
+    run, out = server.restore()
+    assert run.returncode == 0 and 'RESTORE NOTE: SCHEDULED BACKUPS ARE OFF' in out, out
+    assert not (server.app / 'backup-config.env').exists(), 'the old destination would be used'
+
+
+def test_a_restore_stops_when_any_password_would_be_unreadable(tmp_path):
+    """Review rounds 2 and 3. A migration that moves a password reads it and saves it again, and
+    with another key that encrypted the already encrypted text. One that opened was taken as
+    proof of the key, and a ticket note that starts like a token counted as a password."""
+    import os
+    import sqlite3
+    from cryptography.fernet import Fernet
+    db, work = tmp_path / 'old.sqlite3', tmp_path / 'work'
+    theirs, ours = Fernet.generate_key().decode(), Fernet.generate_key().decode()
+    _old_database(db, '0097', {**os.environ, 'FIELD_ENCRYPTION_KEY': theirs}, (
+        'c = get("core", "Client").objects.create(name="Acme")\n'
+        'd = get("core", "Device").objects.create(client=c, name="PC", notes="gAAAAA is what the log showed")\n'
+        'get("core", "WorkOrder").objects.create(client=c, device=d, work_order_number="WO-1", '
+        'device_password="known-password")\n'
+        'get("core", "OrgCredential").objects.create(name="Router", password="router-password")\n'))
+    live = {**os.environ, 'FIELD_ENCRYPTION_KEY': ours}
+
+    run, new = _prepare(work, db, env=live)
+    why = (work / 'why').read_text()
+    assert run.returncode != 0 and why.startswith('The passwords') and '--with-env' in why
+    assert new.joinpath('db.sqlite3').read_bytes() == db.read_bytes(), 'it was changed before the key was checked'
+
+    # The backup's own settings file brings its own key, and the note is no password.
+    run, new = _prepare(work, db, f'FIELD_ENCRYPTION_KEY={theirs}\nSECRET_KEY=x\nDEBUG=True\n', with_env=True, env=live)
+    assert run.returncode == 0, run.stderr
+    stored = _rows(new / 'db.sqlite3', 'SELECT device_password FROM devices')
+    assert Fernet(theirs).decrypt(stored[0][0].encode()) == b'known-password'
+    assert (work / 'notes').read_text() == '' and (new / '.env').stat().st_mode & 0o777 == 0o600
+
+    # One of them opens. The others still would not.
+    con = sqlite3.connect(db)
+    con.execute('UPDATE core_orgcredential SET password = ?', (Fernet(ours).encrypt(b'x').decode(),))
+    con.commit()
+    con.close()
+    run, _ = _prepare(work, db, env=live)
+    assert run.returncode != 0 and re.match(r'\d+ of the \d+ passwords', (work / 'why').read_text())
+    # The key is gone for good, and someone says so: the rest can be had, and it says what can't.
+    run, _ = _prepare(work, db, accept=True, env=live)
+    assert run.returncode == 0 and 'Enter those again' in (work / 'notes').read_text()
+
+
+def test_the_key_check_counts_what_a_key_opens(tmp_path):
+    import sqlite3
+    from cryptography.fernet import Fernet
+    from core.key_check import count_encrypted
+    a, b, db = Fernet.generate_key(), Fernet.generate_key(), tmp_path / 'x.sqlite3'
+    con = sqlite3.connect(db)
+    con.execute('CREATE TABLE "odd ""name" (id INTEGER, "the ""secret" TEXT, body TEXT)')
+    con.commit()
+    where = [('odd "name', 'the "secret')]
+    assert count_encrypted(db, a, where) == (0, 0)
+    con.executemany('INSERT INTO "odd ""name" VALUES (?, ?, ?)', [
+        (1, Fernet(a).encrypt(b'one').decode(), 'gAAAAA in a note'), (2, Fernet(a).encrypt(b'').decode(), ''),
+        (3, Fernet(b).encrypt(b'two').decode(), ''), (4, 'from before it was encrypted', ''), (5, None, ''), (6, '', '')])
+    con.commit()
+    con.close()
+    assert count_encrypted(db, a, where) == (2, 1)
+    assert count_encrypted(db, Fernet.generate_key(), where) == (0, 3)
+    assert count_encrypted(db, [b, a], where) == (3, 0)
+
+
+class _PretendServer:
+    """A whole install in a folder. The service, sudo, curl and flock are small scripts; the
+    restore script, its preparation step and the databases are real."""
+    ITEMS = ('db.sqlite3', 'protected', 'media', '.env', 'backup-config.env', '.rclone.conf')
+
+    def __init__(self, folder):
+        self.folder, self.app, self.stubs = folder, folder / 'app', folder / 'stubs'
+        self.archive = self.app / 'backups' / 'mb-backup-20261203-020000-0800.tar.gz'
+
+    @classmethod
+    def build(cls, folder):
+        import os
+        import shutil
+        import sqlite3
+        import subprocess
+        import tarfile
+        from cryptography.fernet import Fernet
+        repo, self = _repo_root(), cls(folder)
+        app = self.app
+        app.mkdir(parents=True)
+        for name in ('core', 'accounts', 'murphys_bench', 'templates', 'scripts', 'static'):
+            shutil.copytree(repo / name, app / name, ignore=shutil.ignore_patterns('__pycache__', 'tests.py'))
+        shutil.copy(repo / 'manage.py', app)
+        _venv_in(app)
+        for name in ('logs', 'backups', 'protected', 'media'):
+            (app / name).mkdir()
+        env = (f'DEBUG=True\nSECRET_KEY=x\nFIELD_ENCRYPTION_KEY={Fernet.generate_key().decode()}\n'
+               'ALLOWED_HOSTS=localhost\nTIMEZONE=America/Los_Angeles\n')
+        (app / '.env').write_text(env + '# from the backup\n')
+        self.stubs.mkdir()
+        # MB, started, waits at its door while anything holds the maintenance lock alone.
+        (self.stubs / 'sudo').write_text(
+            '#!/bin/bash\nverb="${@: -2:1}"\nlock="$MB_TEST/app/logs/maintenance.lock"\n'
+            'if [ "$verb" = start ] && [ -e "$lock" ] && ! { flock -n -s 9; } 9<"$lock"; then verb=start-locked-out; fi\n'
+            'echo "$verb" >> "$MB_TEST/service"\n')
+        (self.stubs / 'systemctl').write_text('#!/bin/bash\nexit 0\n')
+        # The sign-in page: there while the service runs, unless a test says what else to answer.
+        (self.stubs / 'curl').write_text(
+            '#!/bin/bash\nif [ "$(tail -n 1 "$MB_TEST/service")" = stop ]; then printf 000; exit 7; fi\n'
+            'if [ -f "$MB_TEST/answer" ]; then . "$MB_TEST/answer"; else printf 200; fi\n')
+        for stub in self.stubs.iterdir():
+            stub.chmod(0o755)
+        made = subprocess.run([app / 'venv' / 'bin' / 'python', 'manage.py', 'migrate', '--noinput'], cwd=app,
+                              env=self.env(), capture_output=True, text=True)
+        assert made.returncode == 0, made.stderr
+        (app / 'protected' / 'kept').mkdir()
+        (app / 'protected' / 'kept' / 'photo.jpg').write_text('in the backup')
+        (app / 'media' / 'logo.png').write_text('old logo')
+        with tarfile.open(self.archive, 'w:gz') as tar:
+            tar.add(app / 'db.sqlite3', 'db-20261203-020000.sqlite3')
+            for name in ('.env', 'protected', 'media'):
+                tar.add(app / name, name)
+        # And since then: another .env comment, a photo, a logo, backup settings, and work that is
+        # committed but still only in the -wal file, as a killed job leaves it.
+        (app / '.env').write_text(env + '# live\n')
+        (app / 'protected' / 'since.jpg').write_text('added since')
+        (app / 'media' / 'logo.png').write_text('new logo')
+        (app / 'backup-config.env').write_text('BACKUP_OFFSITE_ENABLED="1"\n# live\n')
+        (app / '.rclone.conf').write_text('# live\n')
+        con = sqlite3.connect(app / 'db.sqlite3')
+        con.execute('PRAGMA journal_mode=WAL')
+        con.execute('CREATE TABLE recent (note TEXT)')
+        con.commit()
+        con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        con.execute("INSERT INTO recent VALUES ('late work')")
+        con.commit()
+        for name in ('db.sqlite3', 'db.sqlite3-wal'):
+            shutil.copy(app / name, folder / name)
+        con.close()
+        for name in ('db.sqlite3', 'db.sqlite3-wal'):
+            os.replace(folder / name, app / name)
+        (folder / 'service').write_text('start\n')
+        return self
+
+    def copy(self, folder):
+        import shutil
+        shutil.copytree(self.folder, folder, symlinks=True)
+        return _PretendServer(folder)
+
+    def env(self, **extra):
+        import os
+        keep = {k: v for k, v in os.environ.items()
+                if k not in ('TIMEZONE', 'DJANGO_SETTINGS_MODULE', 'MB_LOG_FILE', 'ALLOWED_HOSTS', 'TZ', 'PYTHONPATH',
+                             'SECRET_KEY', 'FIELD_ENCRYPTION_KEY', 'DEBUG')}
+        return {**keep, 'PATH': f'{self.stubs}:{_flock_on_path(self.folder)}', 'RESTORE_YES': '1',
+                'RESTORE_TRIES': '2', 'RESTORE_PAUSE': '0', 'MB_TEST': str(self.folder), **extra}
+
+    def start(self, *options, **extra):
+        import subprocess
+        return subprocess.Popen(['bash', str(self.app / 'scripts' / 'restore.sh'), str(self.archive), *options],
+                                cwd=self.app, env=self.env(**extra), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+
+    def restore(self, *options, **extra):
+        import subprocess
+        run = self.start(*options, **extra)
+        try:
+            return run, run.communicate(timeout=180)[0]
+        except subprocess.TimeoutExpired:
+            run.kill()
+            raise AssertionError(f'the restore did not end: {run.communicate()[0]}') from None
+
+    def python(self, *args):
+        import subprocess
+        import sys
+        return subprocess.run([sys.executable, *args], cwd=self.app, env=self.env(),
+                              capture_output=True, text=True, timeout=180)
+
+    def recover(self):
+        """What the next part of MB to start does."""
+        run = self.python('-c', 'from core.restore_swap import before_anything_opens_the_database as b; b(".")')
+        assert run.returncode == 0, run.stdout + run.stderr
+
+    def service(self):
+        return (self.folder / 'service').read_text().split()
+
+    def looks(self, at=None):
+        """'live', 'restored', or what is mixed up. Reads a copy, so that looking changes nothing."""
+        import shutil
+        import tempfile
+        from pathlib import Path
+        at = at or self.app
+
+        def text(*path):
+            return at.joinpath(*path).read_text() if at.joinpath(*path).exists() else None
+        with tempfile.TemporaryDirectory() as tmp:
+            for side in ('', '-wal'):
+                if (at / f'db.sqlite3{side}').exists():
+                    shutil.copy(at / f'db.sqlite3{side}', tmp)
+            db = Path(tmp) / 'db.sqlite3'
+            tables = {r[0] for r in _rows(db, 'SELECT name FROM sqlite_master')} if db.exists() else set()
+            recent = _rows(db, 'SELECT note FROM recent') if 'recent' in tables else None
+            # MB's own, by exact name, and migrated: not just any database with lookalike tables.
+            database = ({'users', 'site_settings', 'django_migrations'} <= tables and
+                        _rows(db, "SELECT count(*) FROM django_migrations WHERE app = 'core'")[0][0] > 100)
+        seen = {'database': database, 'recent': recent, 'photos': sorted(p.name for p in (at / 'protected').rglob('*.jpg')),
+                'logo': text('media', 'logo.png'), 'rclone': text('.rclone.conf'),
+                'schedule': (text('backup-config.env') or '').split('\n')[0][:30]}
+        live = {'database': True, 'recent': [('late work',)], 'photos': ['photo.jpg', 'since.jpg'], 'logo': 'new logo',
+                'rclone': '# live\n', 'schedule': 'BACKUP_OFFSITE_ENABLED="1"'}
+        restored = {'database': True, 'recent': None, 'photos': ['photo.jpg'], 'logo': 'old logo', 'rclone': None,
+                    'schedule': "# Generated by Murphy's Bench "}
+        return 'live' if seen == live else 'restored' if seen == restored else seen
+
+    def leftovers(self):
+        return sorted(str(p.relative_to(self.app)) for p in [
+            *self.app.glob('.restore-*'), *self.app.glob('*.restoring'), *self.app.glob('pre-restore-*')])
+
+    def safe(self):
+        return sorted((self.app / 'backups').glob('pre-restore-*'))
+
+
+@pytest.fixture(scope='session')
+def server_template(tmp_path_factory):
+    return _PretendServer.build(tmp_path_factory.mktemp('server') / 'template')
+
+
+@pytest.fixture
+def server(server_template, tmp_path):
+    return server_template.copy(tmp_path / 'server')
+
+
+def test_a_restore_puts_everything_in_place_and_keeps_what_was_live(server):
+    run, out = server.restore()
+    assert run.returncode == 0, out
+    assert server.looks() == 'restored' and '# live' in (server.app / '.env').read_text()
+    assert server.service() == ['start', 'stop', 'start']
+    safe, = server.safe()
+    assert server.looks(safe) == 'live', 'work still in the -wal file included'
+    assert '# live' in (safe / '.env').read_text()
+    assert f'RESTORE KEPT: {safe}' in out and server.leftovers() == []
+    # With the backup's own settings file, that one goes the same way.
+    run, out = server.restore('--with-env')
+    assert run.returncode == 0, out
+    assert '# from the backup' in (server.app / '.env').read_text()
+    assert (server.app / '.env').stat().st_mode & 0o777 == 0o600
+    assert '# live' in (server.safe()[-1] / '.env').read_text()
+
+
+@pytest.mark.parametrize('how', ['refuses', 'does it and reports failure', 'is the last thing before a stop',
+                                 'is the last thing before the power goes'])
+def test_a_restore_that_fails_at_any_step_leaves_mb_as_it_was(server_template, tmp_path, how):
+    """Every command the restore runs, one at a time, in a fresh copy each: it fails without
+    doing anything, or does it and says it failed, or the whole script is told to stop right
+    after, or is gone right after with no chance to clean up, and the next part of MB to start
+    finds what it left. Each time MB is running with either the old data, all of it, or the new."""
+    import shlex
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    base = server_template.copy(tmp_path / 'base')
+    # The preparation step takes seconds and is tested on its own. Run it once and replay it.
+    python = base.app / 'venv' / 'bin' / 'python'
+    python.write_text(
+        f'#!/bin/bash\ncase "$1" in *restore_prepare.py) ;; *) exec {shlex.quote(sys.executable)} "$@" ;; esac\n'
+        'if [ -d "$MB_TEST/ready" ]; then rm -rf "$2/new"; cp -pR "$MB_TEST/ready/." "$2/"; exit; fi\n'
+        f'{shlex.quote(sys.executable)} "$@" || exit\n'
+        'mkdir "$MB_TEST/ready.part"; cp -pR "$2/." "$MB_TEST/ready.part/"; mv "$MB_TEST/ready.part" "$MB_TEST/ready"\n')
+    python.chmod(0o755)
+    first = base.copy(tmp_path / 'first')
+    run, out = first.restore('--with-env')
+    assert run.returncode == 0, out
+    import shutil
+    shutil.copytree(first.folder / 'ready', base.folder / 'ready')
+    (base.folder / 'ready' / 'safe_parent').unlink()
+
+    # A counter in front of every command. The one it is told about goes wrong.
+    counted = ['cat', 'cp', 'curl', 'cut', 'find', 'flock', 'grep', 'mkdir', 'mktemp', 'mv', 'rm', 'rmdir', 'sort',
+               'sudo', 'tar', 'tr', 'python']
+    path = server_template.env()['PATH']
+    import shutil as sh
+    (base.folder / 'counted').mkdir()
+    for name in counted:
+        real = base.app / 'venv' / 'bin' / 'real-python' if name == 'python' else sh.which(name, path=path)
+        wrapper = base.app / 'venv' / 'bin' / 'python' if name == 'python' else base.folder / 'counted' / name
+        if name == 'python':
+            wrapper.rename(real)
+            real = '$(dirname "$0")/real-python'
+        elif str(real).startswith(str(server_template.folder)):
+            real = f'$MB_TEST/{sh.os.path.relpath(real, server_template.folder)}'
+        wrapper.write_text(
+            '#!/bin/bash\nPATH="${PATH#"$MB_TEST/counted:"}"\n'
+            # Two commands of one pipeline run at once. One number each.
+            'until mkdir "$MB_TEST/turn" 2>/dev/null; do :; done\n'
+            'echo "' + name + ' $*" >> "$MB_TEST/steps"; n=$(wc -l < "$MB_TEST/steps"); rmdir "$MB_TEST/turn"\n'
+            f'real="{real}"\n'
+            'if [ "$n" -eq "$FAIL_AT" ]; then\n  case "$HOW" in\n'
+            '    refuses) exit 1 ;;\n    does*) "$real" "$@"; exit 1 ;;\n'
+            '    *stop) "$real" "$@"; rc=$?; kill -TERM "$(cat "$MB_TEST/pid")"; exit $rc ;;\n'
+            '    *) "$real" "$@"; rc=$?; kill -KILL "$(cat "$MB_TEST/pid")"; exit $rc ;;\n  esac\nfi\n'
+            'exec "$real" "$@"\n')
+        wrapper.chmod(0o755)
+
+    live_env = (base.app / '.env').read_text()
+    import tarfile
+    with tarfile.open(base.archive) as tar:
+        backup_env = tar.extractfile('.env').read().decode()
+
+    def attempt(n):
+        import subprocess
+        one = base.copy(tmp_path / f'{n}')
+        (one.folder / 'ready' / 'safe_parent').write_text(str(one.app / 'backups'))
+        (one.folder / 'steps').write_text('')
+        env = one.env(FAIL_AT=str(n), HOW=how)
+        env['PATH'] = f'{one.folder}/counted:{env["PATH"]}'
+        p = subprocess.run(['bash', '-c', 'echo $$ > "$MB_TEST/pid"; exec bash "$@"', 'x',
+                            str(one.app / 'scripts' / 'restore.sh'), str(one.archive), '--with-env'],
+                           cwd=one.app, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        cut_off = p.returncode == -9
+        if cut_off:
+            one.recover()
+        steps = (one.folder / 'steps').read_text().split('\n')
+        step = steps[n - 1][:160] if len(steps) > n else None
+        state, env_text = one.looks(), (one.app / '.env').read_text() if (one.app / '.env').exists() else ''
+        whole_env = state in ('live', 'restored') and {'live': live_env, 'restored': backup_env}[state] == env_text
+        wrong = []
+        if cut_off:
+            if state not in ('live', 'restored') or not whole_env:
+                wrong.append(f'after the power went: {state} {env_text[-40:]!r}')
+            if (one.app / 'logs' / 'restore-swap.json').exists():
+                wrong.append('the next part of MB left it unfinished')
+        elif p.returncode == 0:
+            if state != 'restored' or not whole_env:
+                wrong.append(f'said it worked: {state}')
+        else:
+            if state != 'live' or not whole_env:
+                wrong.append(f'said it failed: {state}')
+            if 'RESTORE FAILED: ' not in p.stdout:
+                wrong.append('did not say why')
+            if one.safe() and not any(one.safe()[0].iterdir()):
+                wrong.append('left an empty safety folder')
+        if one.service()[-1] != 'start':
+            wrong.append(f'MB is not running: {one.service()}')
+        if one.leftovers() and 'rm' not in str(step) and not cut_off:
+            wrong.append(f'left behind {one.leftovers()}')
+        shutil.rmtree(one.folder)
+        return n, step, wrong, p.stdout
+
+    total = len(attempt_steps(attempt, base))
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(attempt, range(1, total + 1)))
+    bad = [f'step {n} ({step}): {"; ".join(wrong)}\n{out}' for n, step, wrong, out in results if wrong]
+    assert total > 20 and not bad, '\n\n'.join(bad[:4])
+
+
+def attempt_steps(attempt, base):
+    """How many commands an undisturbed restore runs."""
+    steps = 0
+    for guess in (20, 40, 80, 160, 320):
+        if attempt(guess)[1] is None:
+            break
+        steps = guess
+    low, high = steps, guess
+    while high - low > 1:
+        middle = (low + high) // 2
+        if attempt(middle)[1] is None:
+            high = middle
+        else:
+            low = middle
+    return range(low)
+
+
+def test_a_restore_goes_back_when_the_sign_in_page_stops_loading(server):
+    """It loaded before and doesn't now. Redirects don't count: HTTPS forced answers 301 for a
+    page that works and for one that doesn't."""
+    answer = server.folder / 'answer'
+    broken = 'if grep -qx stop "$MB_TEST/service"; then printf 500; else printf 200; fi\n'
+    answer.write_text('case "$*" in *:8001*) ' + broken.strip() + ' ;; *) printf 301 ;; esac\n')
+    # While it was up, the app wrote to the restored database: files with the same names as the
+    # old one's, which SQLite would replay over it.
+    (server.stubs / 'sudo').write_text(
+        '#!/bin/bash\necho "${@: -2:1}" >> "$MB_TEST/service"\nif [ "$(grep -c start "$MB_TEST/service")" = 2 ]; then\n'
+        f'  : > "{server.app}/db.sqlite3-wal"; echo "opened by the restored one" > "{server.app}/db.sqlite3-shm"\nfi\n')
+    run, out = server.restore()
+    assert run.returncode != 0 and 'did not load with the restored data (HTTP 500). Your data was put back' in out
+    assert server.looks() == 'live' and server.safe() == [] and server.leftovers() == []
+    assert server.service() == ['start', 'stop', 'start', 'stop', 'start']
+    # HTTPS forced and all well: 301 from the web server, 200 from the app behind it.
+    answer.write_text('case "$*" in *:8001*Forwarded-Proto*|*Forwarded-Proto*:8001*) printf 200 ;; *) printf 301 ;; esac\n')
+    run, out = server.restore()
+    assert run.returncode == 0 and server.looks() == 'restored', out
+
+
+@pytest.mark.parametrize('refusals, works', [(1, True), (2, False)])
+def test_a_service_that_will_not_start_is_asked_again_and_then_gone_back_from(server, refusals, works):
+    """systemd turns down a start that comes too soon after the last few."""
+    (server.stubs / 'sudo').write_text(
+        '#!/bin/bash\nif [ "$2" = start ] && [ "$(grep -c refused "$MB_TEST/service")" -lt ' + str(refusals) + ' ]; then\n'
+        '  echo refused >> "$MB_TEST/service"; exit 1\nfi\necho "$2" >> "$MB_TEST/service"\n')
+    run, out = server.restore()
+    assert (run.returncode == 0) == works, out
+    assert server.looks() == ('restored' if works else 'live') and server.service()[-1] == 'start'
+    if not works:
+        assert 'did not start with the restored data. Your data was put back' in out
+
+
+def test_a_restore_is_kept_when_mb_was_already_down(server):
+    """That may be why it is being restored, and putting the broken data back helps nobody."""
+    (server.folder / 'answer').write_text('printf 502\n')
+    run, out = server.restore()
+    assert run.returncode != 0 and 'It did not load before the restore either' in out
+    assert server.looks() == 'restored' and server.looks(server.safe()[0]) == 'live'
+    assert server.service()[-1] == 'start'
+
+
+def test_a_restore_waits_for_a_running_job(server):
+    import fcntl
+    import threading
+    import time
+    lock = open(server.app / 'logs' / 'maintenance.lock', 'w')
+    fcntl.flock(lock, fcntl.LOCK_SH)
+    run, said = server.start(), []
+    reader = threading.Thread(target=lambda: said.extend(run.stdout), daemon=True)
+    reader.start()
+    try:
+        end = time.time() + 60
+        while not any('waiting for a background job' in line for line in said) and time.time() < end:
+            time.sleep(0.05)
+        assert any('waiting for a background job' in line for line in said), said
+        time.sleep(0.5)
+        assert run.poll() is None and server.service() == ['start', 'stop'], 'it waits with MB stopped'
+    finally:
+        lock.close()
+        if run.poll() is None and not said:
+            run.kill()
+    assert run.wait(timeout=120) == 0, said
+    assert server.looks() == 'restored'
+
+
+def test_one_restore_or_update_at_a_time(server):
+    """Review round 3: a second restore that was turned down cleaned up the first one's files."""
+    import fcntl
+    import os
+    import subprocess
+    from unittest.mock import patch
+    from core import restore_ops, update_ops
+    logs = server.app / 'logs'
+    with patch.object(restore_ops.backup_ops, '_logs_dir', lambda: logs):
+        assert not restore_ops.operation_running()
+        lock = open(logs / 'operation.lock', 'w')
+        assert not restore_ops.operation_running()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert restore_ops.operation_running()
+        with pytest.raises(ValueError, match='already running'):
+            restore_ops.request_restore('local', server.archive.name)
+        assert update_ops.request_update() is False
+    (server.app / '.restore-theirs').mkdir()
+    for extra in ({}, {'MB_OPERATION_FD': '7'}):     # saying so is not holding it
+        run, out = server.restore(**extra)
+        assert run.returncode != 0 and 'another restore is running' in out and 'Nothing was changed' in out
+    assert server.looks() == 'live' and server.service() == ['start'] and server.leftovers() == ['.restore-theirs']
+    update = subprocess.run(['bash', str(server.app / 'scripts' / 'update.sh')], cwd=server.app, env=server.env(),
+                            capture_output=True, text=True)
+    assert update.returncode == 3 and 'NOTHING HAS BEEN CHANGED' in update.stderr
+    lock.close()
+    if os.geteuid() != 0:
+        # CodeRabbit on #128: a lock file it cannot open ended update.sh before it could say so.
+        (logs / 'operation.lock').chmod(0)
+        update = subprocess.run(['bash', str(server.app / 'scripts' / 'update.sh')], cwd=server.app,
+                                env=server.env(), capture_output=True, text=True)
+        (logs / 'operation.lock').chmod(0o664)
+        assert update.returncode == 3 and 'cannot be read' in update.stderr, update.stderr
+    # With the lock to itself, that folder can only be from a run that was killed outright.
+    assert server.restore()[0].returncode == 0 and server.leftovers() == []
+    # An update that is undoing itself holds the lock, and hands it over.
+    def handed(which):
+        return subprocess.run(['bash', '-c', f'set -e; exec 7<{which}; flock -n 7; MB_OPERATION_FD=7 MB_OPERATION_BY=update bash "$@"',
+                               'x', str(server.app / 'scripts' / 'restore.sh'), str(server.archive)],
+                              cwd=server.app, env=server.env(), capture_output=True, text=True, timeout=120)
+    run = handed('logs/operation.lock')
+    assert run.returncode == 0 and server.looks() == 'restored', run.stdout + run.stderr
+    assert 'under the lock of the update' in run.stdout
+    # Some other file is not this install's lock, whoever says it is (review round 4).
+    (logs / 'other.lock').write_text('')
+    assert 'under the lock of' not in handed('logs/other.lock').stdout
+    with open(logs / 'operation.lock') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        run = handed('logs/other.lock')
+        assert run.returncode != 0 and 'another restore is running' in run.stderr
+
+
+def test_an_update_holds_the_lock_through_its_rollback():
+    src = (_repo_root() / 'scripts' / 'update.sh').read_text()
+    assert src.index('flock -n 7') < src.index('snapshotting before update')
+    assert 'exec 7<&-' not in src and 'flock -u 7' not in src
+    assert 'MB_OPERATION_FD=7 MB_OPERATION_BY=update RESTORE_YES=1 "$APP/scripts/restore.sh" "$BACKUP_TARBALL" --keep-env --accept-unreadable' in src
+
+
+def test_a_restore_stops_when_another_program_has_the_database_open(server):
+    """Closing it afterwards can delete the new database's -wal file, which has the same name."""
+    import sqlite3
+    from pathlib import Path
+    if not Path('/proc/self/fd').exists():
+        pytest.skip('needs /proc')
+    con = sqlite3.connect(server.app / 'db.sqlite3')
+    con.execute('SELECT count(*) FROM recent').fetchone()
+    run, out = server.restore()
+    con.close()
+    assert run.returncode != 0 and 'Another program has the database open (process ' in out
+    assert server.service() == ['start', 'stop', 'start'] and server.safe() == []
+
+
+def test_the_restore_panel_says_what_happened(server):
+    """The wrapper behind the Restore button, and what the panel makes of it."""
+    import subprocess
+    from django.template.loader import render_to_string
+
+    def press(archive, source='local'):
+        (server.app / 'logs' / 'restore-trigger').write_text(json.dumps({'source': source, 'archive': archive}))
+        subprocess.run(['bash', str(server.app / 'scripts' / 'run_restore.sh')], cwd=server.app,
+                       env=server.env(), capture_output=True, text=True, timeout=180)
+        assert not (server.app / 'logs' / 'restore-trigger').exists()
+        status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
+        return status, render_to_string('core/partials/restore_status.html', {'restore_status': status})
+    # Nothing was replaced, so there is nothing to go back to.
+    (server.app / 'backups' / 'mb-backup-20260101-000000.tar.gz').write_text('cut short')
+    for archive, source, why in (('mb-backup-20260101-000000.tar.gz', 'local', 'damaged or incomplete. Nothing was changed.'),
+                                 (server.archive.name, 'onsite', 'the onsite destination is not configured')):
+        status, page = press(archive, source)
+        assert status['state'] == 'failed' and why in status['message'] and status['kept'] == ''
+        assert 'What was there before' not in page
+    status, page = press(server.archive.name)
+    assert status['state'] == 'succeeded' and status['kept'] == str(server.safe()[0]) and status['kept'] in page
+    assert 'Enter those again' in render_to_string('core/partials/restore_status.html', {
+        'restore_status': {**status, 'note': '3 saved passwords cannot be read. Enter those again.'}})
+
+
+@pytest.mark.django_db
+def test_an_update_that_never_started_is_not_called_rolled_back():
+    from django.template.loader import render_to_string
+    for code, says in ((3, 'before it began. Nothing was changed'), (1, 'automatically rolled back')):
+        page = render_to_string('core/partials/update_status.html', {
+            'update_status': {'state': 'failed', 'exit_code': code, 'log_tail': 'x'}, 'update_current': 'v1.0.0'})
+        assert says in re.sub(r'<details.*', '', page, flags=re.S)
+
+
+@pytest.mark.parametrize('mode, value, goes', [
+    ('count', 1, [2, 1, 0, 5]), ('count', 2, [1, 0, 5]), ('count', 9, []), ('age', 3, [5]), ('age', 400, [])])
+def test_pruning_goes_by_when_a_backup_was_taken(tmp_path, mode, value, goes):
+    """By the moment, so clocks going back or a server moved off UTC don't confuse it. Never the
+    one just made, and never a file MB didn't name (review round 3)."""
+    import os
+    import subprocess
+    import sys
+    from datetime import timedelta, timezone as tz
+    src = (_repo_root() / 'scripts' / 'mb_backup.sh').read_text()
+    start = src.index('to_prune(){')
+    functions = src[start:src.index('\n}\n', src.index('ship_and_prune(){')) + 3]
+    pst, pdt, now = tz(timedelta(hours=-8)), tz(timedelta(hours=-7)), datetime.now(tz.utc)
+
+    def name(zone, **ago):
+        return f'mb-backup-{(now - timedelta(**ago)).astimezone(zone):%Y%m%d-%H%M%S%z}.tar.gz'
+    names = [name(pdt, hours=5),                     # reads later than the next one, and is older
+             name(pst, hours=4, minutes=30),
+             name(tz.utc, hours=4),                  # from when the server was on UTC
+             name(pst, hours=0),                     # the one just made
+             'mb-backup-keep-this.tar.gz', name(pst, days=10)]
+    share = tmp_path / 'a share'
+    share.mkdir()
+    for n in names:
+        (share / n).write_text('x')
+    os.utime(share / 'mb-backup-keep-this.tar.gz', (0, 0))
+    (tmp_path / names[3]).write_text('just made')
+    (tmp_path / 'venv' / 'bin').mkdir(parents=True)
+    (tmp_path / 'venv' / 'bin' / 'python').symlink_to(sys.executable)
+    rclone = tmp_path / 'rclone'
+    rclone.write_text('#!/usr/bin/env bash\nshift 2\necho "$1 ${@: -1}" >> "$CALLS"\ncase "$1" in\n copy) cp "$2" "$3" ;;\n'
+                      ' lsf) ls "${@: -1}" ;;\n deletefile) [ ! -f "$STUCK" ] && rm "$2" ;;\nesac\n')
+    rclone.chmod(0o755)
+    (tmp_path / 'conf').write_text('')
+    script = ('set -euo pipefail\nlog() { echo "$*"; }\nfail() { echo "FAIL $*"; exit 1; }\n' + functions
+              + 'ship_and_prune onsite "$SHARE" "$MODE" "$VALUE"\n')
+    env = {**os.environ, 'APP': str(tmp_path), 'RCLONE_BIN': str(rclone), 'RCLONE_CONF': str(tmp_path / 'conf'),
+           'ARCHIVE': str(tmp_path / names[3]), 'SHARE': str(share), 'MODE': mode, 'VALUE': str(value),
+           'LOG': str(tmp_path / 'log'), 'CALLS': str(tmp_path / 'calls'), 'STUCK': str(tmp_path / 'stuck')}
+
+    def run():
+        return subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True)
+    # A file that won't go is said, and doesn't fail the backup.
+    (tmp_path / 'stuck').write_text('')
+    first = run()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert first.stdout.count('WARNING: could not delete the old onsite backup') == len(goes)
+    (tmp_path / 'stuck').unlink()
+    (tmp_path / 'calls').unlink()
+    second = run()
+    assert second.returncode == 0 and 'WARNING' not in second.stdout, second.stdout + second.stderr
+    assert sorted(p.name for p in share.iterdir()) == sorted(n for i, n in enumerate(names) if i not in goes)
+    assert [c.split('/')[-1] for c in (tmp_path / 'calls').read_text().split('\n') if c.startswith('deletefile')] == [
+        names[i] for i in goes]
+
+
+def test_an_update_that_undoes_itself_stays_on_the_data_from_before_it(server):
+    """Review round 4: when MB did not start twice in a row, the failed update's data came back."""
+    import subprocess
+    (server.stubs / 'sudo').write_text(
+        '#!/bin/bash\nif [ "${@: -2:1}" = start ]; then echo refused >> "$MB_TEST/service"; exit 1; fi\n'
+        'echo "${@: -2:1}" >> "$MB_TEST/service"\n')
+    (server.app / 'logs' / 'operation.lock').write_text('')
+    run = subprocess.run(['bash', '-c', 'set -e; exec 7<logs/operation.lock; flock -n 7; MB_OPERATION_FD=7 MB_OPERATION_BY=update bash "$@"',
+                          'x', str(server.app / 'scripts' / 'restore.sh'), str(server.archive)],
+                         cwd=server.app, env=server.env(), capture_output=True, text=True, timeout=120)
+    assert 'under the lock of the update' in run.stdout
+    assert run.returncode != 0 and server.looks() == 'restored', run.stdout
+    assert "is back in place, but Murphy's Bench did not start. Run: sudo" in run.stderr
+    assert not (server.app / 'logs' / 'restore-swap.json').exists()
+
+
+def test_nothing_is_put_back_under_a_running_mb(server):
+    """CodeRabbit: if it can't be stopped, it may have the restored database open."""
+    (server.folder / 'answer').write_text('if grep -qx stop "$MB_TEST/service"; then printf 500; else printf 200; fi\n')
+    (server.stubs / 'sudo').write_text(
+        '#!/bin/bash\nif [ "${@: -2:1}" = stop ] && grep -qx stop "$MB_TEST/service"; then exit 1; fi\n'
+        'echo "${@: -2:1}" >> "$MB_TEST/service"\n')
+    run, out = server.restore()
+    assert run.returncode != 0 and 'could not be stopped to put your data back, so the restored data is live' in out
+    assert server.looks() == 'restored' and server.looks(server.safe()[0]) == 'live'
+    assert f'RESTORE KEPT: {server.safe()[0]}' in out
+
+
+def test_a_backup_that_does_not_hold_everything_is_refused(server):
+    """Review round 4: a missing folder restored "successfully", and a link was all there was of one."""
+    import shutil
+    import subprocess
+    import tarfile
+    whole = server.folder / 'whole'
+    with tarfile.open(server.archive) as tar:
+        tar.extractall(whole, filter='fully_trusted')
+    db = 'db-20261203-020000.sqlite3'
+
+    def attempt(change, says):
+        parts = server.folder / 'parts'
+        shutil.rmtree(parts, ignore_errors=True)
+        shutil.copytree(whole, parts, symlinks=True)
+        change(parts)
+        with tarfile.open(server.archive, 'w:gz') as tar:
+            for part in parts.iterdir():
+                tar.add(part, part.name)
+        run, out = server.restore()
+        assert run.returncode != 0 and says in out and 'Nothing was changed.' in out, out
+        assert server.looks() == 'live' and server.service() == ['start']
+
+    def link(path, target):
+        (shutil.rmtree if path.is_dir() else type(path).unlink)(path)
+        path.symlink_to(target)
+    attempt(lambda p: shutil.rmtree(p / 'media'), 'does not hold the media folder (media/).')
+    attempt(lambda p: shutil.rmtree(p / 'protected'), 'does not hold the attachments folder')
+    attempt(lambda p: link(p / 'protected', server.app / 'protected'), 'only a link to it')
+    attempt(lambda p: link(p / 'media' / 'logo.png', server.app / 'media' / 'logo.png'), 'only links to some files in media/')
+    attempt(lambda p: link(p / db, server.app / 'db.sqlite3'), 'does not hold the database, only a link')
+    # And such a backup is not made in the first place.
+    live = server.app / 'protected'
+    for make, says in ((lambda: link(live / 'since.jpg', server.folder / 'x.jpg'), 'since.jpg is a link'),
+                       (lambda: link(live, server.folder / 'elsewhere'), 'protected/ is a link to')):
+        make()
+        made = subprocess.run(['bash', str(server.app / 'scripts' / 'mb_backup.sh'), '--staging-only',
+                               str(server.folder / 'out.tar.gz')], cwd=server.app, env=server.env(),
+                              capture_output=True, text=True)
+        assert made.returncode != 0 and says in made.stdout, made.stdout
+        assert not (server.folder / 'out.tar.gz').exists()
+
+
+def test_old_backups_are_cleared_out_only_where_the_new_one_went(server):
+    """Review round 4: the destination was changed while a backup was uploading. It went to A, and
+    every backup at B was deleted."""
+    import subprocess
+    app, old = server.app, ['mb-backup-20261201-020000-0800.tar.gz', 'mb-backup-20261202-020000-0800.tar.gz']
+    for place in 'AB':
+        (server.folder / place).mkdir()
+        for name in old:
+            (server.folder / place / name).write_text('x')
+    (app / 'bin').mkdir()
+    (app / '.rclone.conf').write_text('A')
+    (app / 'backup-config.env').write_text('BACKUP_OFFSITE_ENABLED="1"\nBACKUP_RCLONE_REMOTE="remote:x"\n'
+                                           'BACKUP_OFFSITE_RETENTION_MODE="count"\nBACKUP_OFFSITE_RETENTION_VALUE="1"\n')
+    rclone = app / 'bin' / 'rclone'
+    script = ('#!/bin/bash\nplace="$MB_TEST/$(cat "$2")"; shift 2\ncase "$1" in\n'
+              ' copy) {copy} echo B > "$MB_TEST/app/.rclone.conf" ;;\n lsf) ls "$place" ;;\n'
+              ' deletefile) rm "$place/$(basename "$2")" ;;\nesac\n')
+
+    def backup(copy):
+        rclone.write_text(script.format(copy=copy))
+        rclone.chmod(0o755)
+        (app / '.rclone.conf').write_text('A')
+        return subprocess.run(['bash', str(app / 'scripts' / 'mb_backup.sh')], cwd=app, env=server.env(),
+                              capture_output=True, text=True, timeout=120)
+    # It said it was sent, and it is not there: nothing older goes.
+    run = backup('')
+    assert run.returncode != 0 and 'nothing old was cleared out' in run.stdout, run.stdout
+    assert sorted(p.name for p in (server.folder / 'A').iterdir()) == old
+    run = backup('cp "$2" "$place";')
+    assert run.returncode == 0, run.stdout + run.stderr
+    kept, = (server.folder / 'A').iterdir()
+    assert kept.name not in old
+    assert sorted(p.name for p in (server.folder / 'B').iterdir()) == old, 'the new place has nothing to do with it'
+
+
+def test_one_of_two_restore_requests_wins(tmp_path):
+    """Review round 4: one caller was told yes, and the other one's backup was what got restored."""
+    import threading
+    from unittest.mock import patch
+    from core import restore_ops
+    (tmp_path / 'logs').mkdir()
+    names = ['mb-backup-20261201-020000.tar.gz', 'mb-backup-20261202-020000.tar.gz']
+    with patch.object(restore_ops.backup_ops, '_logs_dir', lambda: tmp_path / 'logs'):
+        for _ in range(60):
+            for left in (tmp_path / 'logs').iterdir():
+                left.unlink()
+            together, told = threading.Barrier(2), {}
+
+            def ask(name):
+                together.wait()
+                try:
+                    restore_ops.request_restore('local', name)
+                    told[name] = 'yes'
+                except ValueError as exc:
+                    told[name] = str(exc)
+            threads = [threading.Thread(target=ask, args=(n,)) for n in names]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+            winner = json.loads((tmp_path / 'logs' / 'restore-trigger').read_text())['archive']
+            assert told[winner] == 'yes'
+            assert 'already running' in told[names[1 - names.index(winner)]]
+            assert json.loads((tmp_path / 'logs' / 'restore-status.json').read_text())['archive'] == winner
+            assert not list((tmp_path / 'logs').glob('restore-trigger.*'))
+
+
+def test_a_restore_killed_while_getting_ready_does_not_hold_the_button_shut(tmp_path):
+    from unittest.mock import patch
+    from core import restore_ops
+    with patch.object(restore_ops.backup_ops, '_logs_dir', lambda: tmp_path):
+        (tmp_path / 'restore-status.json').write_text(json.dumps({'state': 'running', 'message': 'downloading'}))
+        assert not restore_ops.is_running()
+        status = restore_ops.read_status()
+        assert status['state'] == 'failed' and 'Nothing was changed' in status['message']
+        restore_ops.request_restore('local', 'mb-backup-20261201-020000.tar.gz')
+        assert restore_ops.is_running()
+
+
+def _a_dead_pid():
+    """The process id of a restore that was killed outright."""
+    import subprocess
+    gone = subprocess.Popen(['true'])
+    gone.wait()
+    return gone.pid
+
+
+class _PowerCut(BaseException):
+    """Nothing catches this, and nothing cleans up after it."""
+
+
+def _swap_folder(root, env=True):
+    """The names a swap moves, as small files: live ones saying `live`, prepared ones `new`."""
+    import shutil
+    shutil.rmtree(root, ignore_errors=True)
+    for folder in ('logs', 'backups/safe', 'work/new'):
+        (root / folder).mkdir(parents=True)
+    for where, word in ((root, 'live'), (root / 'work' / 'new', 'new')):
+        for name in ('db.sqlite3', 'backup-config.env') + (('.env',) if env or word == 'live' else ()):
+            (where / name).write_text(word)
+        for name in ('protected', 'media'):
+            (where / name).mkdir()
+            (where / name / 'f').write_text(word)
+    for name in ('db.sqlite3-wal', 'db.sqlite3-shm', '.rclone.conf'):
+        (root / name).write_text('live')             # the restored settings have no .rclone.conf
+
+
+def _swap_state(root):
+    def word(name):
+        path = root / name / 'f' if name in ('protected', 'media') else root / name
+        return path.read_text() if path.exists() else '-'
+    return ' '.join(word(n) for n in ('db.sqlite3', 'db.sqlite3-wal', 'db.sqlite3-shm', 'protected', 'media', '.env',
+                                      'backup-config.env', '.rclone.conf'))
+
+
+@pytest.mark.parametrize('kind', ['restore', 'update'])
+@pytest.mark.parametrize('works', [True, False])
+def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatch, kind, works):
+    import os
+    """Review round 4: killed right after the restored database went in, MB was left with it beside
+    the live photos. Here the power goes after every single change the swap makes on disk, and
+    again after every change made while putting that right."""
+    from core import restore_swap
+    live, new = 'live live live live live live live live', 'new - - new new new new -'
+    root, cut = tmp_path / 'app', {'after': None, 'seen': 0}
+
+    def counted(real):
+        def act(*args, **kwargs):
+            result = real(*args, **kwargs)
+            cut['seen'] += 1
+            if cut['seen'] == cut['after']:
+                raise _PowerCut
+            return result
+        return act
+    for name in ('rename', 'replace', 'unlink', 'rmdir'):
+        monkeypatch.setattr(restore_swap.os, name, counted(getattr(restore_swap.os, name)))
+    started, up, loads = [], [], {'restored': True}
+    monkeypatch.setattr(restore_swap.os, 'sync', lambda: None)      # not this machine's whole disk, 100 times
+
+    def service(verb):
+        up[:] = [verb]
+        if verb == 'start':
+            started.append(_swap_state(root))
+        return True
+    monkeypatch.setattr(restore_swap, '_service', service)
+    monkeypatch.setattr(restore_swap, '_wait_for_sign_in', lambda app: up == ['start'] and (
+        loads['restored'] or _swap_state(root) == live))
+
+    def until(after, action):
+        cut.update(after=after, seen=0)
+        try:
+            action()
+            return True
+        except _PowerCut:
+            # Whoever was putting it right was cut off too. This test plays that part, and is not dead.
+            plan = restore_swap.read(root)
+            if plan and plan.get('owner', [0])[0] == os.getpid():
+                restore_swap._write(root, {**plan, 'owner': [dead, plan['owner'][1]]})
+            return False
+        finally:
+            cut['after'] = None
+
+    def go():
+        restore_swap.begin(root, kind, root / 'work', root / 'backups' / 'safe', was_up=kind == 'restore', owner=dead)
+        restore_swap.swap(root)
+    loads['restored'] = works
+    dead = _a_dead_pid()
+    tried, first = 0, 0
+    while True:
+        first += 1
+        _swap_folder(root)
+        if until(first, go):
+            break
+        second = 0
+        while True:
+            second += 1
+            _swap_folder(root)
+            assert not until(first, go)
+            journal = restore_swap.read(root)
+            if journal is None:                      # before it was written, and so before anything
+                assert _swap_state(root) == live
+                break
+            started.clear()
+            finished = until(second, lambda: restore_swap.before_anything_opens_the_database(root))
+            assert all(seen in (live, new) for seen in started), 'MB was started on a mix'
+            if not finished:
+                # Until it is put right, the file that says so is still there.
+                assert _swap_state(root) in (live, new) or restore_swap.read(root)['phase'] == 'swapping'
+                restore_swap.before_anything_opens_the_database(root)
+            tried += 1
+            state = _swap_state(root)
+            assert state in (live, new), (first, second, state)
+            if journal['phase'] == 'swapping':
+                assert state == (new if kind == 'update' else live), (first, second)
+            elif journal['phase'] == 'swapped':
+                # All in place, and not yet known to work: it stays if the sign-in page loads.
+                assert state == (new if kind == 'update' or works else live), (first, second)
+            assert started and started[-1] == state and up == ['start'], 'MB was started on something else'
+            assert all(seen in (live, new) for seen in started), 'MB was started on a mix'
+            assert restore_swap.read(root) is None and not (root / 'work').exists()
+            status = json.loads((root / 'logs' / 'restore-status.json').read_text())
+            assert status['kept'] == (str(root / 'backups' / 'safe') if state == new else '')
+            if finished:
+                break
+    assert _swap_state(root) == new and tried > 100
+    # Whatever happens later, what was accepted is never taken back.
+    restore_swap.accept(root)
+    loads['restored'] = False
+    restore_swap.before_anything_opens_the_database(root)
+    assert _swap_state(root) == new
+
+
+def test_what_was_unpacked_is_on_the_disk_before_it_goes_live(tmp_path, monkeypatch):
+    """Found by cutting the power to a real server: the files had been renamed into place and were
+    empty, because their contents had not been written yet."""
+    from core import restore_swap
+    root, order = tmp_path / 'app', []
+    _swap_folder(root)
+    real_write, real_rename = restore_swap._write, restore_swap._rename
+    monkeypatch.setattr(restore_swap.os, 'sync', lambda: order.append('sync'))
+    monkeypatch.setattr(restore_swap, '_write', lambda app, data: order.append(data['phase']) or real_write(app, data))
+    monkeypatch.setattr(restore_swap, '_rename', lambda a, b: order.append('rename') or real_rename(a, b))
+    restore_swap.begin(root, 'restore', root / 'work', root / 'backups' / 'safe')
+    restore_swap.swap(root)
+    assert [o for i, o in enumerate(order) if o != 'rename' or order[i - 1] != 'rename'] == [
+        'stopped', 'sync', 'swapping', 'rename', 'swapped']
+
+
+def test_a_restore_that_finished_is_never_reported_as_not(tmp_path, monkeypatch):
+    """The power going right after it was accepted, before the button's job said so."""
+    from unittest.mock import patch
+    from core import restore_ops, restore_swap
+    real_unlink = restore_swap.os.unlink
+    for cut in (False, True):
+        root = tmp_path / str(cut)
+        _swap_folder(root)
+        (root / 'logs' / 'restore-status.json').write_text(json.dumps({'state': 'running', 'message': 'restoring'}))
+        restore_swap.begin(root, 'restore', root / 'work', root / 'backups' / 'safe')
+        restore_swap.swap(root)
+
+        def unlink(*args, **kwargs):
+            if cut and 'restore-swap.json' in str(args[0]):
+                raise _PowerCut
+            return real_unlink(*args, **kwargs)
+        monkeypatch.setattr(restore_swap.os, 'unlink', unlink)
+        monkeypatch.setattr(restore_swap, '_service', lambda verb: True)
+        try:
+            restore_swap.accept(root)
+        except _PowerCut:
+            assert cut
+        monkeypatch.setattr(restore_swap.os, 'unlink', real_unlink)
+        restore_swap.before_anything_opens_the_database(root)
+        with patch.object(restore_ops.backup_ops, '_logs_dir', lambda: root / 'logs'):
+            status = restore_ops.read_status()
+        assert (status['state'], status['kept']) == ('succeeded', str(root / 'backups' / 'safe'))
+
+
+def test_going_back_survives_a_power_cut_too(tmp_path, monkeypatch):
+    from core import restore_swap
+    root = tmp_path / 'app'
+    live = 'live live live live live live live live'
+    monkeypatch.setattr(restore_swap, '_service', lambda verb: True)
+    monkeypatch.setattr(restore_swap, '_wait_for_sign_in', lambda app: True)
+    monkeypatch.setattr(restore_swap.os, 'sync', lambda: None)
+    real = {name: getattr(restore_swap.os, name) for name in ('rename', 'replace', 'unlink', 'rmdir')}
+    after = 0
+    while True:
+        after += 1
+        for name, function in real.items():
+            monkeypatch.setattr(restore_swap.os, name, function)
+        _swap_folder(root)
+        restore_swap.begin(root, 'restore', root / 'work', root / 'backups' / 'safe', owner=_a_dead_pid())
+        restore_swap.swap(root)
+        # What MB leaves beside a database it opened and wrote nothing to.
+        (root / 'db.sqlite3-wal').write_text('')
+        (root / 'db.sqlite3-shm').write_text('opened by the restored one')
+        plan = restore_swap.read(root)
+        restore_swap._write(root, {**plan, 'stamp': restore_swap._stamp(root)})
+        seen = []
+
+        def counted(function):
+            def act(*args, **kwargs):
+                result = function(*args, **kwargs)
+                seen.append(1)
+                if len(seen) == after:
+                    raise _PowerCut
+                return result
+            return act
+        for name, function in real.items():
+            monkeypatch.setattr(restore_swap.os, name, counted(function))
+        try:
+            restore_swap.undo(root)
+            break
+        except _PowerCut:
+            for name, function in real.items():
+                monkeypatch.setattr(restore_swap.os, name, function)
+            if restore_swap.read(root)['phase'] == 'swapped':
+                continue                             # before it began: the restored data stands, whole
+            restore_swap.before_anything_opens_the_database(root)
+            assert _swap_state(root) == live, after
+    assert _swap_state(root) == live and after > 10
+
+
+def test_mb_puts_an_unfinished_restore_right_before_it_opens_the_database(server):
+    """Through the door every process uses, with a real command."""
+    import fcntl
+    from core import restore_swap
+    # Stopped halfway: the restored database is in, the photos are not.
+    work, safe = server.app / '.restore-x', server.app / 'backups' / 'pre-restore-x'
+    (work / 'new').mkdir(parents=True)
+    safe.mkdir()
+    prepared = server.folder / 'p'
+    import tarfile
+    with tarfile.open(server.archive) as tar:
+        tar.extractall(prepared, filter='fully_trusted')
+    (prepared / 'db-20261203-020000.sqlite3').rename(work / 'new' / 'db.sqlite3')
+    for name in ('protected', 'media'):
+        (prepared / name).rename(work / 'new' / name)
+    restore_swap.begin(server.app, 'restore', work, safe, owner=_a_dead_pid())
+    real, done = restore_swap.os.rename, []
+
+    def rename(a, b):
+        real(a, b)
+        done.append(b)
+        if str(b) == str(server.app / 'db.sqlite3'):
+            raise _PowerCut
+    restore_swap.os.rename = rename
+    try:
+        with pytest.raises(_PowerCut):
+            restore_swap.swap(server.app)
+    finally:
+        restore_swap.os.rename = real
+    assert server.looks() not in ('live', 'restored')
+
+    # A restore is at it this very moment: wait, don't touch.
+    with open(server.app / 'logs' / 'operation.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(restore_swap.SwapError, match='too long'):
+            restore_swap.recover_if_needed(server.app, patience=0.3)
+    run = server.python('manage.py', 'check_sla_overdue')
+    assert run.returncode == 0 and '[SLA]' in run.stdout, run.stdout + run.stderr
+    assert server.looks() == 'live' and server.service()[-1] == 'start' and server.leftovers() == []
+    status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
+    assert status['state'] == 'failed' and 'cut off in the middle' in status['message'] and 'put back' in status['message']
+
+    # One that can't be put right: MB says so, and where everything is, and does not start.
+    restore_swap._write(server.app, {'phase': 'swapping', 'kind': 'restore', 'work': str(work), 'safe': str(safe),
+                                     'names': [{'name': 'protected', 'old': True, 'new': True}]})
+    (server.app / 'protected').rename(server.folder / 'gone')
+    run = server.python('manage.py', 'check_sla_overdue')
+    assert run.returncode != 0 and "Murphy's Bench is not starting" in run.stderr and str(safe) in run.stderr
+
+
+def test_a_command_that_was_waiting_finds_the_unfinished_restore(server, monkeypatch, settings):
+    """It came through the door before the swap began, and was let go when the restore was killed."""
+    from io import StringIO
+    from django.core.management import CommandError, call_command
+    from core import restore_swap
+    asked = []
+    monkeypatch.setattr(restore_swap, 'read', lambda app: {'phase': 'swapping'})
+    monkeypatch.setattr(restore_swap, 'recover_if_needed', lambda app: asked.append(app) or (_ for _ in ()).throw(
+        restore_swap.SwapError('test')))
+    with pytest.raises(CommandError, match='cut off in the middle'):
+        call_command('check_sla_overdue', stdout=StringIO())
+    assert asked == [settings.BASE_DIR]
+
+
+def test_the_update_script_says_nothing_changed_only_while_that_is_so():
+    """Exit 3 is what the panel goes by. Every `fail` comes before the new code is checked out, and
+    nothing after that uses it."""
+    src = (_repo_root() / 'scripts' / 'update.sh').read_text()
+    assert re.search(r'^fail\(\) \{ .*exit 3; \}$', src, re.M)
+    after = src[src.index('From here on, any failure AUTO-ROLLS-BACK'):]
+    assert not re.search(r'(^|[^\w])fail "', after) and 'rollback "' in after
+
+
+@pytest.mark.parametrize('loads', [True, False])
+def test_a_restore_cut_off_before_its_sign_in_check_gets_it_afterwards(server, monkeypatch, loads):
+    """CodeRabbit on #128: it was kept, and called done, without anyone asking for the page."""
+    from core import restore_swap
+    (server.app / '.restore-x' / 'new').mkdir(parents=True)
+    safe = server.app / 'backups' / 'pre-restore-x'
+    safe.mkdir()
+    import tarfile
+    with tarfile.open(server.archive) as tar:
+        tar.extractall(server.app / '.restore-x' / 'new', filter='fully_trusted')
+    new = server.app / '.restore-x' / 'new'
+    (new / 'db-20261203-020000.sqlite3').rename(new / 'db.sqlite3')
+    (new / '.env').unlink()
+    (new / 'backup-config.env').write_text("# Generated by Murphy's Bench (test)\n")
+    restore_swap.begin(server.app, 'restore', server.app / '.restore-x', safe, was_up=True, owner=_a_dead_pid())
+    restore_swap.swap(server.app)
+    (server.folder / 'service').write_text('start\nstop\n')
+    if not loads:                                    # the page loads on the old data only
+        (server.folder / 'answer').write_text(
+            'if [ -e "$MB_TEST/app/backups/pre-restore-x/db.sqlite3" ]; then printf 500; else printf 200; fi\n')
+    # MB itself, starting: what is there is whole, and it can't ask itself for a page.
+    monkeypatch.setattr(restore_swap, 'in_the_service', lambda: True)
+    restore_swap.before_anything_opens_the_database(server.app)
+    assert restore_swap.read(server.app)['phase'] == 'swapped' and server.service() == ['start', 'stop']
+    restore_swap._let_go(server.app)             # this test is not MB; MB's own share ends with it
+    # The next of its jobs.
+    run = server.python('manage.py', 'check_sla_overdue')
+    assert run.returncode == 0 and '[SLA]' in run.stdout, run.stdout + run.stderr
+    assert server.looks() == ('restored' if loads else 'live')
+    assert server.service()[-1] == 'start' and restore_swap.read(server.app) is None
+    status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
+    assert (status['state'], status['kept']) == (('succeeded', str(safe)) if loads else ('failed', ''))
+
+
+def test_a_job_looks_again_after_taking_the_lock_again(monkeypatch, settings):
+    """CodeRabbit on #128: between the two, another restore can begin and be cut off."""
+    from core import restore_swap
+    from core.management import base
+    left = [{'phase': 'swapping'}, {'phase': 'swapping'}]
+    monkeypatch.setattr(restore_swap, 'read', lambda app: left[0] if left else None)
+    monkeypatch.setattr(restore_swap, 'recover_if_needed', lambda app: left.pop())
+    with base.not_during_a_restore():
+        assert left == []
+
+
+def test_whoever_waits_knows_a_restore_from_somebody_putting_it_right(tmp_path, monkeypatch):
+    import fcntl
+    import os
+    import subprocess
+    from core import restore_swap
+    _swap_folder(tmp_path / 'app')
+    root = tmp_path / 'app'
+    gone = subprocess.Popen(['true'])
+    gone.wait()
+    with open(root / 'logs' / 'operation.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        monkeypatch.setattr(restore_swap.os, 'sync', lambda: None)
+        restore_swap.begin(root, 'restore', root / 'work', root / 'backups' / 'safe', owner=os.getpid())
+        restore_swap.swap(root)
+        # The restore itself is alive, and what is there is whole: go on.
+        assert restore_swap.recover_if_needed(root, patience=0.2) is None
+        # It is dead, so whoever has the lock may be about to take it all back: wait.
+        plan = restore_swap.read(root)
+        restore_swap._write(root, {**plan, 'owner': [gone.pid, restore_swap._boot()]})
+        with pytest.raises(restore_swap.SwapError):
+            restore_swap.recover_if_needed(root, patience=0.2)
+
+
+def test_nothing_that_came_in_through_the_door_is_running_when_the_swap_is(server):
+    """CodeRabbit on #128: a program outside MB's jobs (a manage.py shell) could look, find nothing
+    to do, and open the database while a swap began. Every process now keeps a share of the lock."""
+    import subprocess
+    shell = subprocess.Popen([server.app / 'venv' / 'bin' / 'python', '-c',
+                              'import os, sys; os.environ["DJANGO_SETTINGS_MODULE"] = "murphys_bench.settings"; '
+                              'sys.path.insert(0, "."); import django; django.setup(); print("in", flush=True); '
+                              'sys.stdin.readline()'], cwd=server.app, env=server.env(), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True)
+    run = None
+    try:
+        assert _line_within(shell.stdout, 'in', 60)
+        run = server.start()
+        assert _line_within(run.stdout, 'waiting for a background job', 60)
+        # It waits, for as long as the shell is open: nothing has been moved.
+        record = json.loads((server.app / 'logs' / 'restore-swap.json').read_text())
+        assert server.looks() == 'live' and record['phase'] == 'stopped', record
+        shell.stdin.write('\n')
+        shell.stdin.flush()
+        assert run.wait(timeout=180) == 0 and server.looks() == 'restored'
+    finally:
+        for process in (shell, run):
+            if process is not None and process.poll() is None:
+                process.kill()
+            if process is not None:
+                process.wait()
+
+
+def test_restored_data_that_was_worked_on_is_never_taken_back(server):
+    """CodeRabbit on #128: it went live, something wrote to it, then the page check failed. Going
+    back would lose that work."""
+    (server.folder / 'answer').write_text(
+        'if [ "$(grep -c start "$MB_TEST/service")" -ge 2 ]; then\n'
+        '  "$MB_TEST/app/venv/bin/python" -c "import sqlite3; c = sqlite3.connect(\\"$MB_TEST/app/db.sqlite3\\"); '
+        'c.execute(\\"create table if not exists typed (x)\\"); c.execute(\\"insert into typed values (1)\\"); c.commit()"\n'
+        '  printf 500\nelse printf 200; fi\n')
+    run, out = server.restore()
+    assert run.returncode != 0 and 'already being worked on, so it was kept' in out, out
+    assert _rows(server.app / 'db.sqlite3', 'SELECT count(*) FROM typed')[0][0] >= 1
+    assert server.looks(server.safe()[0]) == 'live' and server.service()[-1] == 'start'
+
+
+@pytest.mark.parametrize('case', ['stop fails', 'worked on', 'page loads late', 'never started', 'was down and still is',
+                                  'a job holds on'])
+def test_a_cut_off_restore_is_finished_honestly(server, monkeypatch, case):
+    """CodeRabbit on #128: success was reported when MB did not start, or when the page check
+    failed and MB could not be stopped; and work done before the check could be undone."""
+    from core import restore_swap
+    import tarfile
+    new = server.app / '.restore-x' / 'new'
+    new.mkdir(parents=True)
+    safe = server.app / 'backups' / 'pre-restore-x'
+    safe.mkdir()
+    with tarfile.open(server.archive) as tar:
+        tar.extractall(new, filter='fully_trusted')
+    (new / 'db-20261203-020000.sqlite3').rename(new / 'db.sqlite3')
+    (new / '.env').unlink()
+    (new / 'backup-config.env').write_text("# Generated by Murphy's Bench (test)\n")
+    restore_swap.begin(server.app, 'restore', server.app / '.restore-x', safe, was_up=case not in ('never started', 'was down and still is'),
+                       owner=_a_dead_pid())
+    restore_swap.swap(server.app)
+    (server.folder / 'service').write_text('start\nstop\n')
+    services = []
+
+    def service(verb):
+        services.append(verb)
+        if case == 'worked on' and verb == 'start':
+            import sqlite3
+            con = sqlite3.connect(server.app / 'db.sqlite3')
+            con.execute('CREATE TABLE IF NOT EXISTS typed (x)')
+            con.commit()
+            con.close()
+        return not ((case == 'stop fails' and verb == 'stop') or (case == 'never started' and verb == 'start'))
+    monkeypatch.setattr(restore_swap, '_service', service)
+    if case == 'a job holds on':
+        take = restore_swap._take
+        monkeypatch.setattr(restore_swap, '_take', lambda fd, wait, *kind: False if wait == 300 else take(fd, wait, *kind))
+    monkeypatch.setattr(restore_swap, 'sign_in_page', lambda app: '200' if case == 'page loads late' and len(services) else '500')
+    monkeypatch.setattr(restore_swap.time, 'sleep', lambda s: None)
+    message = restore_swap.recover_if_needed(server.app)
+    status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
+    if case == 'page loads late':
+        assert server.looks() == 'restored' and status['state'] == 'succeeded'
+    elif case == 'worked on':
+        assert server.looks() == 'restored' and status['state'] == 'failed', message
+        assert 'already being worked on' in message
+        assert 'typed' in {r[0] for r in _rows(server.app / 'db.sqlite3', 'SELECT name FROM sqlite_master')}
+    else:
+        assert server.looks() == 'restored' and status['state'] == 'failed', message
+        assert {'stop fails': 'could not be stopped', 'worked on': 'already being worked on',
+                'never started': 'could not be started', 'was down and still is': 'did not before',
+                'a job holds on': 'did not finish in time'}[case] in message
+        if case == 'a job holds on':
+            assert services[-2:] == ['stop', 'start'], services
+    assert restore_swap.read(server.app) is None
+
+
+def test_after_a_power_cut_mb_starting_does_not_lock_out_the_job_that_finishes_it(server):
+    """At boot MB starts first and keeps its share of the lock. The job that finishes a restore cut
+    off as `swapped` has to ask MB for its page without having the lock to itself."""
+    import sys
+    import time
+    import subprocess
+    import tarfile
+    from core import restore_swap
+    new = server.app / '.restore-x' / 'new'
+    new.mkdir(parents=True)
+    safe = server.app / 'backups' / 'pre-restore-x'
+    safe.mkdir()
+    with tarfile.open(server.archive) as tar:
+        tar.extractall(new, filter='fully_trusted')
+    (new / 'db-20261203-020000.sqlite3').rename(new / 'db.sqlite3')
+    (new / '.env').unlink()
+    (new / 'backup-config.env').write_text("# Generated by Murphy's Bench (test)\n")
+    restore_swap.begin(server.app, 'restore', server.app / '.restore-x', safe, was_up=True, owner=_a_dead_pid())
+    restore_swap.swap(server.app)
+    (server.folder / 'service').write_text('start\n')
+    # MB, as it comes up at boot: through the door, and then holding its share.
+    mb = subprocess.Popen([sys.executable, '-c', (
+        'import sys, time; sys.path.insert(0, "."); from core import restore_swap as r; '
+        'r.in_the_service = lambda: True; r.before_anything_opens_the_database("."); print("up", flush=True); '
+        'time.sleep(900)')], cwd=server.app, env=server.env(), stdout=subprocess.PIPE, text=True)
+    try:
+        assert _line_within(mb.stdout, 'up', 60)
+        began = time.monotonic()
+        run = server.python('manage.py', 'check_sla_overdue')
+        assert run.returncode == 0 and '[SLA]' in run.stdout, run.stdout + run.stderr
+        assert time.monotonic() - began < 60, 'the job waited for MB to let go'
+        assert server.looks() == 'restored' and restore_swap.read(server.app) is None
+    finally:
+        mb.kill()
+        mb.wait()
+
+
+def test_a_job_holding_on_after_a_failed_check_leaves_mb_running(server):
+    """CodeRabbit on #128: the page check failed, MB was stopped to put the data back, and a job
+    that came in meanwhile did not finish in time. The data stayed and MB stayed stopped."""
+    (server.folder / 'answer').write_text(
+        'if [ "$(grep -c start "$MB_TEST/service")" -lt 2 ]; then printf 200; exit 0; fi\n'
+        'if [ ! -e "$MB_TEST/holding" ]; then : > "$MB_TEST/holding"\n'
+        '  ( exec 9<"$MB_TEST/app/logs/maintenance.lock"; flock -s 9; sleep 15 ) >/dev/null 2>&1 &\n'
+        '  sleep 1; fi\nprintf 500\n')
+    run, out = server.restore(RESTORE_JOB_WAIT='1')
+    assert run.returncode != 0 and 'A background job was still running' in out, out
+    assert server.looks() == 'restored' and server.service()[-2:] == ['stop', 'start'], server.service()
 

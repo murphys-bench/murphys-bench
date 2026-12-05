@@ -1,4 +1,5 @@
 {% load mb_tabler %}
+{% include 'core/settings/_clock_mismatch.html' %}
 <div class="card mb-3">
     <div class="card-header"><div><h3 class="card-title">Backups</h3><div class="card-subtitle">Each backup is a consistent snapshot of the database, attachments and settings, shipped <strong>off this server</strong> to the destinations below; the MB server itself is never a backup location.</div></div></div>
     {# The status block carries its own "Run backup now" <form>, so it must sit OUTSIDE the settings form: a nested form's closing tag ends the outer form early and orphans every field below it (the v0.14.0 regression). #}

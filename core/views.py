@@ -24,6 +24,7 @@ from django.utils import timezone
 from django.utils.html import escape
 from two_factor.views import SetupView as TwoFactorSetupView
 from .middleware import mfa_setup_is_mandatory
+from .shop_time import clock_mismatch, day_end, day_start
 from .models import (
     FollowUp,
     WorkOrder, WorkOrderNote, WorkOrderItem, Client, Device, Mileage, ChecklistItem,
@@ -48,6 +49,7 @@ from .forms import (WorkOrderForm, ClientForm, ContactForm, DeviceForm, DeviceQu
                     CompanySettingsForm, OutboundEmailSettingsForm, InboundEmailSettingsForm,
                     AttachmentSettingsForm, SecuritySettingsForm, MileageSettingsForm,
                     ColorSettingsForm, InvoiceNinjaSettingsForm, BackupSettingsForm,
+                    TimeZoneForm,
                     ProspectForm, EstimateForm, SaleForm, SaleCheckoutForm,
                     ContractForm)
 
@@ -93,11 +95,12 @@ def _audit_entries(obj):
     keys like 'items' that shadow dict.items().
     """
     from auditlog.models import LogEntry
+    from .shop_time import local_changes
     entries = LogEntry.objects.get_for_object(obj).select_related('actor')[:50]
     result = []
     for entry in entries:
         changes = []
-        for field, values in (entry.changes or {}).items():
+        for field, values in local_changes(type(obj), entry.changes).items():
             old_val = values[0] if len(values) > 0 else ''
             new_val = values[1] if len(values) > 1 else ''
             changes.append({'field': field, 'old': old_val, 'new': new_val})
@@ -788,8 +791,8 @@ def _wo_record_context(request, wo):
     from django.utils import timezone
     context = {}
     # Days open
-    end = wo.completed_date.date() if wo.completed_date else timezone.now().date()
-    context['days_open'] = (end - wo.created_at.date()).days
+    end = timezone.localdate(wo.completed_date) if wo.completed_date else timezone.localdate()
+    context['days_open'] = (end - timezone.localdate(wo.created_at)).days
     context['wo_audit'] = _audit_entries(wo)
     ct = ContentType.objects.get_for_model(WorkOrder)
     context['wo_attachments'] = Attachment.objects.filter(content_type=ct, object_id=wo.pk)
@@ -1293,7 +1296,7 @@ class MileageDistanceView(LoginRequiredMixin, View):
 
 class MileageCreateView(LoginRequiredMixin, View):
     def get(self, request):
-        form = MileageForm(initial={'trip_date': timezone.now().date()})
+        form = MileageForm(initial={'trip_date': timezone.localdate()})
         return render(request, 'core/mileage_form.html', {'form': form})
 
     def post(self, request):
@@ -1365,7 +1368,7 @@ class WorkOrderMileageCreateView(LoginRequiredMixin, View):
         parts = [client.address_line1, client.address_city, client.address_state, client.address_zip] if client else []
         client_address = ', '.join(p for p in parts if p)
         form = MileageForm(initial={
-            'trip_date': timezone.now().date(),
+            'trip_date': timezone.localdate(),
             'from_location': settings.shop_address,
             'to_location': client_address,
             'purpose': 'Onsite service call',
@@ -3402,8 +3405,8 @@ class InvoiceExportView(LoginRequiredMixin, View):
                 inv.invoiced_date or '',
                 inv.paid_date or '',
                 inv.get_payment_method_display() if inv.payment_method else '',
-                wo.created_at.date() if wo.created_at else '',
-                wo.completed_date.date() if wo.completed_date else '',
+                timezone.localdate(wo.created_at) if wo.created_at else '',
+                timezone.localdate(wo.completed_date) if wo.completed_date else '',
                 inv.notes,
             ])
 
@@ -5149,6 +5152,21 @@ def _can_view_reports(user):
     return _is_admin(user) or user.has_perm_flag('can_view_reports')
 
 
+def _report_range(params):
+    """(first day, last day, first moment, last moment) asked for. No last day, or one that
+    isn't a date, means today; no first day means the 30 days up to the last."""
+    from datetime import date, timedelta
+    try:
+        end_date = date.fromisoformat(params.get('end_date', ''))
+    except ValueError:
+        end_date = timezone.localdate()
+    try:
+        start_date = date.fromisoformat(params.get('start_date', ''))
+    except ValueError:
+        start_date = end_date - timedelta(days=30) if end_date.year > 1 else date.min
+    return start_date, end_date, day_start(start_date), day_end(end_date)
+
+
 class ReportsView(LoginRequiredMixin, View):
     def get(self, request):
         if not _can_view_reports(request.user):
@@ -5163,7 +5181,7 @@ class ReportsView(LoginRequiredMixin, View):
         """Everything the Reports page and the Reports PDF need, from the same
         domain / start_date / end_date parameters. `params` is request.GET for
         the page and request.POST for the PDF, so both show the same numbers."""
-        from datetime import timedelta, date
+        from datetime import timedelta
         from django.db.models import Count, F, Q, Sum
         from django.db.models.functions import TruncDay
 
@@ -5174,24 +5192,7 @@ class ReportsView(LoginRequiredMixin, View):
         if domain not in REPORTS_DOMAINS:
             domain = 'financial'
 
-        # Date range
-        end_date_str = params.get('end_date', '')
-        start_date_str = params.get('start_date', '')
-        try:
-            end_date = date.fromisoformat(end_date_str)
-        except ValueError:
-            end_date = date.today()
-        try:
-            start_date = date.fromisoformat(start_date_str)
-        except ValueError:
-            start_date = end_date - timedelta(days=30)
-
-        start_dt = timezone.make_aware(
-            timezone.datetime(start_date.year, start_date.month, start_date.day)
-        )
-        end_dt = timezone.make_aware(
-            timezone.datetime(end_date.year, end_date.month, end_date.day, 23, 59, 59)
-        )
+        start_date, end_date, start_dt, end_dt = _report_range(params)
 
         tickets_in_range = Ticket.objects.filter(created_at__range=(start_dt, end_dt))
 
@@ -5451,7 +5452,7 @@ class ReportsView(LoginRequiredMixin, View):
                 amt = sale.amount or Decimal('0')
                 revenue_total += amt
                 if sale.paid_at:
-                    period_totals[_period_key(sale.paid_at.date())] += amt
+                    period_totals[_period_key(timezone.localdate(sale.paid_at))] += amt
                 client_type_totals[_client_type_label(sale.client)] += amt
                 source_totals['Counter Sales'] += amt
 
@@ -5709,20 +5710,8 @@ class ReportsCSVView(LoginRequiredMixin, View):
             raise PermissionDenied
 
         import csv
-        from datetime import timedelta, date
 
-        end_date_str = request.GET.get('end_date', '')
-        start_date_str = request.GET.get('start_date', '')
-        try:
-            end_date = date.fromisoformat(end_date_str)
-        except ValueError:
-            end_date = date.today()
-        try:
-            start_date = date.fromisoformat(start_date_str)
-        except ValueError:
-            start_date = end_date - timedelta(days=30)
-        start_dt = timezone.make_aware(timezone.datetime(start_date.year, start_date.month, start_date.day))
-        end_dt = timezone.make_aware(timezone.datetime(end_date.year, end_date.month, end_date.day, 23, 59, 59))
+        start_date, end_date, start_dt, end_dt = _report_range(request.GET)
 
         response = HttpResponse(content_type='text/csv')
         response['Content-Disposition'] = f'attachment; filename="report_{report}.csv"'
@@ -5884,7 +5873,7 @@ class ReportsCSVView(LoginRequiredMixin, View):
                     sale.amount or '',
                     sale.get_payment_method_display() if sale.payment_method else '',
                     sale.reference or '',
-                    sale.paid_at.date() if sale.paid_at else '',
+                    timezone.localdate(sale.paid_at) if sale.paid_at else '',
                 ])
 
         else:
@@ -7631,7 +7620,7 @@ class WorkOrderBillingUpdateView(LoginRequiredMixin, View):
         if billing_status in valid_statuses:
             invoice.billing_status = billing_status
 
-        today = timezone.now().date()
+        today = timezone.localdate()
         if billing_status == 'invoiced' and not invoice.invoiced_date:
             invoice.invoiced_date = today
         if billing_status in ('paid', 'paid_direct') and not invoice.paid_date:
@@ -7702,6 +7691,7 @@ SETTINGS_TABS = [
     ('mileage',      'Mileage',        MileageSettingsForm),
     ('invoice_ninja', 'Invoice Ninja', InvoiceNinjaSettingsForm),
     ('backups',       'Backups',        BackupSettingsForm),
+    ('time_zone',     'Time zone',      TimeZoneForm),
     ('repair_types',     'Repair Types',     None),
     ('canned_responses', 'Canned Responses', None),
     ('checklist_items',  'Checklist Items',  None),
@@ -7726,7 +7716,18 @@ SETTINGS_TABS = [
 # 'backups' is rendered as a card INSIDE the Maintenance tab (alongside Updates),
 # not as its own nav entry — its SETTINGS_TABS row exists only so its form lands
 # in forms_map and the POST dispatch can find BackupSettingsForm.
-SETTINGS_NAV_TABS = [(key, label) for key, label, _ in SETTINGS_TABS if key != 'backups']
+# 'time_zone' is the same: its own card, and its own Save, on the Company tab.
+SETTINGS_CARDS = {'backups': 'maintenance', 'time_zone': 'company'}
+SETTINGS_NAV_TABS = [(key, label) for key, label, _ in SETTINGS_TABS if key not in SETTINGS_CARDS]
+
+
+
+def _settings_url(asked):
+    """The Settings tab that holds `asked`, which comes from the browser. The address is built
+    from MB's own list, never from that text; a name that isn't in it goes to Company."""
+    tab = next((key for key, _, _ in SETTINGS_TABS if key == asked), 'company')
+    return f"{reverse('core:settings')}?tab={SETTINGS_CARDS.get(tab, tab)}"
+
 
 # Groups the flat tab list into labeled, collapsible sidebar sections.
 SETTINGS_TAB_GROUPS = [
@@ -8058,7 +8059,7 @@ class UpdateTriggerView(SettingsAdminMixin, View):
             return HttpResponse('Forbidden', status=403)
         from . import update_ops
         if not update_ops.request_update():
-            messages.warning(request, 'An update is already in progress.')
+            messages.warning(request, 'An update, an install or a restore is already in progress.')
         return render(request, 'core/partials/update_status.html', _update_status_context())
 
 
@@ -8118,6 +8119,7 @@ class RestoreArchivesView(SettingsAdminMixin, View):
         archives, errors = restore_ops.list_archives(site)
         return render(request, 'core/partials/restore_archives.html',
                       {'archives': archives, 'archive_errors': errors,
+                       'old_names': any(not a['has_offset'] for a in archives),
                        **_restore_status_context()})
 
 
@@ -8188,6 +8190,7 @@ class SettingsView(SettingsAdminMixin, View):
         ctx = {
             'settings': site,
             'active_tab': active_tab,
+            'clock_mismatch': clock_mismatch(),
             'tabs': SETTINGS_NAV_TABS,
             'tab_groups': _grouped_settings_nav(active_tab),
             'forms': forms_map,
@@ -8267,7 +8270,7 @@ class SettingsView(SettingsAdminMixin, View):
         tab = request.POST.get('tab', 'company')
         FormClass = next((fc for key, _, fc in SETTINGS_TABS if key == tab), None)
         if FormClass is None:
-            return redirect(f"{request.path}?tab={tab}")
+            return redirect(_settings_url(tab))
 
         form = FormClass(request.POST, request.FILES, instance=site, prefix=tab)
         if form.is_valid():
@@ -8286,7 +8289,7 @@ class SettingsView(SettingsAdminMixin, View):
                         f'Backup settings saved, but the destination config could not be '
                         f'regenerated: {exc}.',
                     )
-                return redirect(f"{request.path}?tab=maintenance")
+                return redirect(_settings_url('backups'))
             if tab == 'outbound' and not SendingAddress.objects.exists():
                 # First save with an empty address list: seed the default from
                 # the company email so outgoing mail always has a real,
@@ -8299,18 +8302,19 @@ class SettingsView(SettingsAdminMixin, View):
                     messages.info(request, f'Added {seed} as the default sending address '
                                            f'(from Company Info). Edit it below.')
             messages.success(request, 'Settings saved.')
-            return redirect(f"{request.path}?tab={tab}")
+            return redirect(_settings_url(tab))
 
         forms_map = {}
         for key, _, FC in SETTINGS_TABS:
             if not FC:
                 continue
             forms_map[key] = form if key == tab else FC(instance=site, prefix=key)
-        # The Backups form is a card inside the Maintenance tab — re-render there.
-        active_tab = 'maintenance' if tab == 'backups' else tab
+        # A card's form re-renders on the tab that holds it.
+        active_tab = SETTINGS_CARDS.get(tab, tab)
         ctx = {
             'settings': site,
             'active_tab': active_tab,
+            'clock_mismatch': clock_mismatch(),
             'tabs': SETTINGS_NAV_TABS,
             'tab_groups': _grouped_settings_nav(active_tab),
             'forms': forms_map,

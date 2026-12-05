@@ -24,26 +24,42 @@ TRIGGER="$APP/logs/restore-trigger"
 RCLONE="$APP/bin/rclone"
 RCLONE_CONF="$APP/.rclone.conf"
 
-write_status() {  # state, message
-    PY_STATUS="$STATUS" PY_STATE="$1" PY_MSG="${2:-}" "$PY" - <<'PYEOF' 2>/dev/null || true
+write_status() {  # state, message, kept (folder holding what was live), note
+    PY_STATUS="$STATUS" PY_STATE="$1" PY_MSG="${2:-}" PY_KEPT="${3:-}" PY_NOTE="${4:-}" "$PY" - <<'PYEOF' 2>/dev/null || true
 import json, os, datetime
 with open(os.environ['PY_STATUS'], 'w') as f:
     json.dump({'state': os.environ['PY_STATE'],
                'message': os.environ.get('PY_MSG', ''),
+               'kept': os.environ.get('PY_KEPT', ''),
+               'note': os.environ.get('PY_NOTE', ''),
                'at': datetime.datetime.now(datetime.timezone.utc).isoformat()}, f)
 PYEOF
 }
 
-finish() {  # state, message
-    write_status "$1" "$2"
+finish() {  # state, message, kept, note
+    # systemd stops watching for the button, until someone resets it by hand, when the job
+    # runs more than 5 times in 10 seconds. A refusal takes less than one, so stretch it.
+    if [ "$SECONDS" -lt 3 ]; then sleep $((3 - SECONDS)); fi
+    write_status "$1" "$2" "${3:-}" "${4:-}"
     rm -f "$TRIGGER"
     [ "$1" = "succeeded" ] && exit 0 || exit 1
 }
 
 [ -f "$TRIGGER" ] || exit 0
 
-SOURCE="$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1])).get('source',''))" "$TRIGGER" 2>/dev/null || true)"
-NAME="$("$PY"   -c "import json,sys;print(json.load(open(sys.argv[1])).get('archive',''))" "$TRIGGER" 2>/dev/null || true)"
+# The lock first, then the request: at every moment either the request file is there or the lock
+# is held, which is how the app knows that a restore is on its way. Held through the download too.
+mkdir -p logs
+[ -e logs/operation.lock ] || : > logs/operation.lock
+exec 7<logs/operation.lock
+flock -n 7 || finish failed "An update, an install or another restore is running. Try again when it has finished. Nothing was changed."
+# Taken, so that a server that goes down during this does not start it over by itself when it is back.
+REQUEST="$(mktemp)"
+trap 'rm -f "$REQUEST" "${OUT:-}"' EXIT
+mv "$TRIGGER" "$REQUEST"
+
+SOURCE="$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1])).get('source',''))" "$REQUEST" 2>/dev/null || true)"
+NAME="$("$PY"   -c "import json,sys;print(json.load(open(sys.argv[1])).get('archive',''))" "$REQUEST" 2>/dev/null || true)"
 
 case "$SOURCE" in
     local|onsite|offsite) ;;
@@ -51,7 +67,7 @@ case "$SOURCE" in
 esac
 
 # Re-validate independently of the caller. Same pattern as restore_ops.ARCHIVE_RE.
-if ! printf '%s' "$NAME" | grep -Eq '^(mb-backup|preupdate)-[0-9]{8}-[0-9]{6}\.tar\.gz$'; then
+if ! printf '%s' "$NAME" | grep -Eq '^(mb-backup|preupdate)-[0-9]{8}-[0-9]{6}([+-][0-9]{4})?\.tar\.gz$'; then
     finish failed "refused: '${NAME}' is not a backup archive name"
 fi
 
@@ -92,8 +108,15 @@ write_status running "restoring from $NAME"
 
 # RESTORE_YES skips the interactive confirmation; the UI already gated it.
 # restore.sh decides for itself whether the bundled .env is needed.
-if RESTORE_YES=1 "$APP/scripts/restore.sh" "$ARCHIVE" >>"$APP/logs/restore.log" 2>&1; then
-    finish succeeded "restored from $NAME"
+# What restore.sh has to say to the person is in marked lines at the end of its output.
+OUT="$(mktemp)"
+said() { sed -n "s/^RESTORE $1: //p" "$OUT"; }
+MB_OPERATION_FD=7 MB_OPERATION_BY=restore RESTORE_YES=1 "$APP/scripts/restore.sh" "$ARCHIVE" > "$OUT" 2>&1
+rc=$?
+cat "$OUT" >> "$APP/logs/restore.log"
+if [ "$rc" -eq 0 ]; then
+    finish succeeded "restored from $NAME" "$(said KEPT | tail -n 1)" "$(said NOTE | tr '\n' ' ')"
 else
-    finish failed "restore failed — see logs/restore.log. The pre-restore copy is under backups/."
+    WHY="$(said FAILED | tail -n 1)"
+    finish failed "${WHY:-The restore stopped without saying why. See logs/restore.log.}" "$(said KEPT | tail -n 1)"
 fi
