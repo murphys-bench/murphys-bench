@@ -75,15 +75,10 @@ write_status running "preparing"
 
 # One that was cut off in the middle first, under the lock this holds: anything below that starts MB's
 # code would otherwise wait on this very lock to finish it (CodeRabbit on #128).
-if [ -e "$APP/logs/restore-swap.json" ] && ! WHY="$("$PY" -m core.restore finish --locked 2>&1 >/dev/null)"; then
-    # It may have got some way, and told the panel so: that stays (CodeRabbit on #128).
-    if [ "$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1])).get('state',''))" "$STATUS" 2>/dev/null)" != running ]; then
-        rm -f "$TRIGGER"; exit 1
-    fi
+# The panel stays this request's meanwhile: how the earlier one ended goes to logs/restore.log.
+if [ -e "$APP/logs/restore-swap.json" ] && ! WHY="$(MB_RESTORE_PANEL_BUSY=1 "$PY" -m core.restore finish --locked 2>&1 >/dev/null)"; then
     finish failed "An earlier restore was cut off in the middle and could not be finished (${WHY:-see logs/restore.log}). This restore did not start."
 fi
-# Finishing it told the panel how that one ended; this one is under way (CodeRabbit on #128).
-write_status running "preparing"
 
 ARCHIVE="$APP/backups/$NAME"
 

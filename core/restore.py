@@ -116,7 +116,12 @@ def _remove_record(app):
 
 
 def _tell(app, state, message, kept='', note=''):
-    """Step 9, for the Restore panel."""
+    """Step 9, for the Restore panel. Not while the Restore button is under way with a newer request
+    (MB_RESTORE_PANEL_BUSY=1, set by run_restore.sh when it finishes an earlier one first): the panel is
+    that request's, and an end shown even for a moment stops it watching (CodeRabbit on #128). The
+    earlier one's end is in logs/restore.log, and printed."""
+    if os.environ.get('MB_RESTORE_PANEL_BUSY') == '1':
+        return
     _write_file(Path(app) / 'logs' / 'restore-status.json', json.dumps({
         'state': state, 'message': message, 'kept': kept, 'note': note,
         'at': datetime.datetime.now(datetime.timezone.utc).isoformat()}))

@@ -26135,6 +26135,9 @@ def test_the_restore_button_finishes_a_cut_off_restore_under_its_own_lock(server
     import sys
     python = server.app / 'venv' / 'bin' / 'python'
     python.write_text('#!/bin/bash\ncase "$2" in *remote_target*) cp "$MB_TEST/app/logs/restore-status.json" "$MB_TEST/while" ;; esac\n'
+                      # Right after the earlier one is finished: the panel must still be watching this one.
+                      'case "$*" in *"core.restore finish"*) ' + shlex.quote(sys.executable) + ' "$@"; rc=$?\n'
+                      '  cp "$MB_TEST/app/logs/restore-status.json" "$MB_TEST/after-finish"; exit $rc ;; esac\n'
                       f'exec {shlex.quote(sys.executable)} "$@"\n')
     (server.app / 'logs' / 'restore-trigger').write_text(json.dumps({'source': 'offsite', 'archive': server.archive.name}))
     began = time.monotonic()
@@ -26143,6 +26146,7 @@ def test_the_restore_button_finishes_a_cut_off_restore_under_its_own_lock(server
     assert time.monotonic() - began < 60, 'it waited on its own lock'
     assert restore.read(server.app) is None
     assert json.loads((server.folder / 'while').read_text())['state'] == 'running'
+    assert json.loads((server.folder / 'after-finish').read_text())['state'] == 'running'
     assert 'cut off in the middle' in (server.app / 'logs' / 'restore.log').read_text()
 
 
