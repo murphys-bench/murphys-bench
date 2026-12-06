@@ -25956,7 +25956,17 @@ def test_the_scripts_never_read_a_setting_that_may_be_unset_without_a_default():
     assert not bad, bad
 
 
-def test_what_was_prepared_is_on_the_disk_before_the_record_names_it(tmp_path, monkeypatch):
+@pytest.fixture
+def keeps_signals():
+    """restore.run takes over Ctrl-C and the like for its own process; this one is pytest's (CodeRabbit on #128)."""
+    import signal
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    yield
+    for sig, handler in saved.items():
+        signal.signal(sig, handler)
+
+
+def test_what_was_prepared_is_on_the_disk_before_the_record_names_it(tmp_path, monkeypatch, keeps_signals):
     """Found on the test server: an update's undo cut off by the power at step 4. The record was on the
     disk, the prepared copy it names was not, and recovery swapped in an empty database."""
     from core import restore
@@ -26101,7 +26111,7 @@ def test_the_restore_button_finishes_a_cut_off_restore_under_its_own_lock(server
     assert 'cut off in the middle' in (server.app / 'logs' / 'restore.log').read_text()
 
 
-def test_a_first_record_cut_off_while_written_keeps_what_it_names(tmp_path, monkeypatch):
+def test_a_first_record_cut_off_while_written_keeps_what_it_names(tmp_path, monkeypatch, keeps_signals):
     """CodeRabbit on #128: told to stop while the first record was being written, it cleared away the
     prepared folder that the record, already on the disk, names."""
     from pathlib import Path
