@@ -24462,6 +24462,10 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
         wrong = []
         run = _cut_run(one, case, MB_RESTORE_TEST_CUT=f'{step}:{how}')
         said = run.stdout + run.stderr
+        if how in ('kill', 'power') and run.returncode != -9:
+            wrong.append(f'it was not cut off: {run.returncode}')         # CodeRabbit on #128
+        if how == 'share' and not (one.app / 'logs' / 'test-share.pid').exists():
+            wrong.append('no program took a share')
         record = restore.read(one.app)
         state = one.looks()
         if record is not None and state not in ('live', 'restored') and restore.safe_to_run(one.app, record):
@@ -24477,8 +24481,11 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
         if how == 'power':
             with open(one.folder / 'service', 'a') as f:
                 f.write('stop\n')                       # down with the power
+            before_boot = restore.read(one.app)
             booted = one.python('-c', 'import core.restore as r; r.in_the_service = lambda: True; '
                                       'from core.restore_swap import before_anything_opens_the_database as b; b(".")')
+            if before_boot is not None and restore.read(one.app) is None:
+                wrong.append('MB itself, starting, finished it: only a job may (Mike, Dec 5)')
             if booted.returncode == 0:
                 if one.looks() not in ('live', 'restored') or not restore.safe_to_run(one.app, restore.read(one.app)):
                     wrong.append(f'MB started at boot on {one.looks()}')
@@ -24509,7 +24516,7 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
                 if len(safe) != 1 or status.get('kept') != str(safe[0]) or one.looks(safe[0]) != 'live':
                     wrong.append(f'restored, and what was live is not kept where the panel says: {status} {safe}')
                 worked = case in ('keeps', 'update')
-                if (status.get('state') == 'succeeded') != worked:
+                if status.get('state') != ('succeeded' if worked else 'failed'):
                     wrong.append(f'the panel says {status.get("state")}: {message}')
                 if case == 'was down' and 'does not load' not in message:
                     wrong.append(f'the panel does not say the page does not load: {message}')
@@ -24849,8 +24856,8 @@ def test_an_update_that_undoes_itself_stays_on_the_data_from_before_it(server):
     assert 'under the lock of the update' in run.stdout
     assert run.returncode != 0 and server.looks() == 'restored', run.stdout
     assert "is back in place, but Murphy's Bench did not start. Run: sudo" in run.stderr
-    # Kept until MB runs (plan: the record goes only once MB runs). When it can start, the next job finishes it.
-    assert json.loads((server.app / 'logs' / 'restore-swap.json').read_text())['step'] == 'telling'
+    # Kept until MB runs and its page is asked for. When it can start, the next job finishes it.
+    assert json.loads((server.app / 'logs' / 'restore-swap.json').read_text())['step'] == 'decided'
     (server.stubs / 'sudo').write_text('#!/bin/bash\necho "${@: -2:1}" >> "$MB_TEST/service"\n')
     server.recover()
     assert not (server.app / 'logs' / 'restore-swap.json').exists() and server.service()[-1] == 'start'
@@ -25417,6 +25424,7 @@ def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatc
                 # All in place, and not yet known to work: it stays if the sign-in page loads.
                 assert state == (new if kind == 'update' or works else live), (first, second, record['step'])
             assert started and started[-1] == state and up == ['start'], 'MB was started on something else'
+            assert all(seen in (live, new) for seen in started), 'MB was started on a mix'   # CodeRabbit on #128
             assert restore.read(root) is None and not (root / 'work').exists()
             status = json.loads((root / 'logs' / 'restore-status.json').read_text())
             assert status['kept'] == (str(root / 'backups' / 'safe') if state == new else '')
@@ -25854,6 +25862,7 @@ def test_a_restore_cut_off_before_mb_stopped_is_finished_without_waiting_for_mb(
     from core import restore
     _left_at(server, 'about-to-stop')
     restore._write(server.app, {**restore.read(server.app), 'step': 'stopping'})
+    (server.folder / 'service').write_text('start\n')        # MB, still up (CodeRabbit on #128)
     worker = open(server.app / 'logs' / 'maintenance.lock')
     fcntl.flock(worker, fcntl.LOCK_SH)                    # MB, still up, with its share
     monkeypatch.setenv('RESTORE_JOB_WAIT', '30')
@@ -25900,8 +25909,10 @@ def test_a_backup_never_clears_away_a_work_folder_another_run_is_still_making(se
                             str(server.folder / 'out.tar.gz')], cwd=server.app, env=server.env(),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
-        time.sleep(2)
-        assert making.exists() and abandoned.exists() and run.poll() is None, 'it swept without waiting'
+        until = time.monotonic() + 3
+        while time.monotonic() < until:             # the whole time the lock is held (CodeRabbit on #128)
+            assert making.exists() and abandoned.exists() and run.poll() is None, 'it swept without waiting'
+            time.sleep(0.05)
     finally:
         runs.close()
     assert run.wait(timeout=180) == 0, run.stdout.read()
@@ -26025,3 +26036,119 @@ def test_restored_data_that_cannot_be_read_is_kept_not_put_back(server, monkeypa
     monkeypatch.setattr(restore, '_contents', lambda app: None)
     state, message = restore.recover_if_needed(server.app)
     assert server.looks() == 'restored' and state == 'failed' and 'could not be read, so it was kept' in message
+
+
+@pytest.mark.parametrize('web, app, says', [('503', '200', '503'), ('301', '200', '200'), ('000', '200', '200'),
+                                            ('200', '500', '200')])
+def test_the_sign_in_check_asks_the_app_directly_only_past_a_redirect(tmp_path, monkeypatch, web, app, says):
+    """CodeRabbit on #128: a web server answering 503 was passed over for the app's own 200."""
+    import subprocess
+    from core import restore
+    (tmp_path / '.env').write_text('ALLOWED_HOSTS=shop.example\n')
+    answers = iter([web, app])
+
+    def run(args, **kwargs):
+        out = '' if args[0] == 'systemctl' else next(answers)
+        return subprocess.CompletedProcess(args, 0, stdout=out, stderr='')
+    monkeypatch.setattr(restore.subprocess, 'run', run)
+    assert restore.sign_in_page(tmp_path) == says
+
+
+def test_a_backup_whose_destination_cannot_be_listed_fails_and_clears_nothing(server):
+    """CodeRabbit on #128: the copy could not be confirmed, and the run still said it was shipped."""
+    place = _backup_place(server)
+    old = sorted(p.name for p in place.iterdir())
+    rclone = server.app / 'bin' / 'rclone'
+    rclone.write_text(rclone.read_text().replace(' lsf) ls "$place" ;;', ' lsf) exit 1 ;;'))
+    run = _backup(server)
+    assert run.returncode != 0 and 'could not list' in run.stdout and 'shipped to' not in run.stdout, run.stdout
+    assert old == sorted(p.name for p in place.iterdir() if p.name in old)
+    assert json.loads((server.app / 'logs' / 'backup-status.json').read_text())['state'] == 'failed'
+
+
+def test_the_newest_complete_backup_is_kept_even_when_the_clock_went_back(tmp_path):
+    """CodeRabbit on #128: the one just made is complete but reads older than a complete one already
+    there; the newest complete one by when it was taken is kept."""
+    import subprocess
+    import sys
+    src = (_repo_root() / 'scripts' / 'mb_backup.sh').read_text()
+    to_prune = src[src.index('to_prune(){'):src.index('\n}\n', src.index('to_prune(){')) + 3]
+    (tmp_path / 'venv' / 'bin').mkdir(parents=True)
+    (tmp_path / 'venv' / 'bin' / 'python').symlink_to(sys.executable)
+    made = 'mb-backup-20261201-020000-0800.tar.gz'
+    names = ['mb-backup-20261204-020000-0800.tar.gz', 'mb-backup-20261203-020000-0800-incomplete.tar.gz', made]
+    run = subprocess.run(['bash', '-c', to_prune + 'printf "%s\\n" "${@:4}" | to_prune "$1" "$2" "$3"', 'x', 'count',
+                          '1', made, *names], env={'APP': str(tmp_path), 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.split() == ['mb-backup-20261203-020000-0800-incomplete.tar.gz']
+
+
+def test_the_restore_button_finishes_a_cut_off_restore_under_its_own_lock(server):
+    """CodeRabbit on #128: the button holds the operation lock, and looking up a destination started MB's
+    code, which waited two minutes on that very lock to finish the cut-off restore, then said the
+    destination was not configured."""
+    import subprocess
+    import time
+    from core import restore
+    _left_at(server, 'about-to-stop')
+    restore._write(server.app, {**restore.read(server.app), 'step': 'stopping'})
+    (server.app / 'logs' / 'restore-trigger').write_text(json.dumps({'source': 'offsite', 'archive': server.archive.name}))
+    began = time.monotonic()
+    subprocess.run(['bash', str(server.app / 'scripts' / 'run_restore.sh')], cwd=server.app, env=server.env(),
+                   capture_output=True, text=True, timeout=300)
+    assert time.monotonic() - began < 60, 'it waited on its own lock'
+    assert restore.read(server.app) is None
+    assert 'cut off in the middle' in (server.app / 'logs' / 'restore.log').read_text()
+
+
+def test_a_first_record_cut_off_while_written_keeps_what_it_names(tmp_path, monkeypatch):
+    """CodeRabbit on #128: told to stop while the first record was being written, it cleared away the
+    prepared folder that the record, already on the disk, names."""
+    from pathlib import Path
+    from core import restore
+    app = tmp_path / 'app'
+    (app / 'logs').mkdir(parents=True)
+    (app / 'backups').mkdir()
+    archive = app / 'backups' / 'a.tar.gz'
+    archive.write_text('x')
+    monkeypatch.setattr(restore, 'APP', app)
+    monkeypatch.setattr(restore, '_operation_lock', lambda app: (None, False))
+    monkeypatch.setattr(restore, '_prepare', lambda app, opts, work: (False, [], app / 'backups'))
+    monkeypatch.setattr(restore, 'sign_in_page', lambda app: '200')
+    monkeypatch.setattr(restore.os, 'sync', lambda: None)
+    real = restore._write
+
+    def write(app, rec):
+        real(app, rec)
+        raise restore.Interrupted()                  # on the disk, and then told to stop
+    monkeypatch.setattr(restore, '_write', write)
+    monkeypatch.setenv('RESTORE_YES', '1')
+    assert restore.run([str(archive)]) == 1
+    rec = restore.read(app)
+    assert rec is not None and Path(rec['work']).is_dir()
+
+
+def test_the_panel_reads_the_status_again_before_saying_nothing_was_changed(tmp_path):
+    """CodeRabbit on #128: read as running just before the restore finished, it was reported as stopped
+    before it got ready."""
+    from unittest.mock import patch
+    from core import restore_ops
+    (tmp_path / 'logs').mkdir()
+    status = tmp_path / 'logs' / 'restore-status.json'
+    status.write_text(json.dumps({'state': 'running', 'message': 'restoring'}))
+
+    def finishes():
+        status.write_text(json.dumps({'state': 'succeeded', 'message': 'restored from x', 'kept': 'k'}))
+        return False
+    with patch.object(restore_ops.backup_ops, '_base_dir', lambda: tmp_path), \
+            patch.object(restore_ops.backup_ops, '_logs_dir', lambda: tmp_path / 'logs'), \
+            patch.object(restore_ops, 'is_running', finishes):
+        assert restore_ops.read_status()['state'] == 'succeeded'
+
+
+def test_the_installer_finishes_a_cut_off_restore_before_it_migrates():
+    """CodeRabbit on #128: on a server whose venv was missing, the check at the top had no Python to run
+    it with, and the installer went on to migrate the database a cut-off restore had left."""
+    src = (_repo_root() / 'scripts' / 'install.sh').read_text()
+    finish = src.rindex('"$VENV/python" -m core.restore finish --locked')
+    assert src.index('"$VENV/pip" install -q -r requirements.txt') < finish < src.index('"$VENV/python" manage.py migrate --noinput')

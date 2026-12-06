@@ -199,11 +199,14 @@ def safe_to_run(app, rec):
     return data is not None
 
 
-def waits_for_a_page_check(rec):
-    """In place and whole, and not yet known to load: done only when the sign-in page loads, which MB
-    itself, starting, cannot ask for. The next of its jobs does."""
-    return rec.get('step') == 'in-place' or (rec.get('step') == 'decided' and rec.get('kind') == 'update'
-                                            and rec.get('decision') == 'keep' and not rec.get('checked'))
+def left_to_a_job(rec):
+    """Whether what is left to do is not renames: checking the sign-in page, telling the panel, removing
+    the record. MB itself, starting, does none of that (Mike, Dec 5: "Yes, simplify it"); it only puts
+    the data back together, the way the record has committed to. The restore, or the next of MB's
+    background jobs, does the rest."""
+    step = rec.get('step')
+    return (step in ('in-place', 'telling') or (step == 'decided' and rec.get('decision') == 'keep')
+            or (step in ('about-to-stop', 'stopping') and rec.get('kind') == 'restore'))
 
 
 def attended(app, rec):
@@ -267,8 +270,9 @@ def _start_mb():
 
 def sign_in_page(app):
     """The sign-in page as the running app serves it: '200', or whatever came back instead. Through
-    the web server first. With HTTPS forced that answers 301 before any page is made, so then straight
-    to the app, as the HTTPS proxy in front of it would ask."""
+    the web server first. With HTTPS forced that answers a redirect before any page is made, and a server
+    may have no web server in front at all; only then straight to the app, as the HTTPS proxy in front
+    of it would ask."""
     def ask(*args):
         try:
             return subprocess.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '10', *args],
@@ -285,7 +289,9 @@ def sign_in_page(app):
         pass
     host = ['-H', f"Host: {host if host not in ('', '*') else '127.0.0.1'}"]
     code = ask(*host, 'http://127.0.0.1/account/login/')
-    if code == '200':
+    if code == '200' or not (code.startswith('3') or code == '000'):
+        # Only a redirect (HTTPS forced) or no web server at all is a reason to ask the app directly. A web
+        # server that answers 502 or 503 is what people get, whatever the app says (CodeRabbit on #128).
         return code
     try:
         unit = subprocess.run(['systemctl', 'show', '-p', 'ExecStart', '--value', 'murphys-bench'],
@@ -525,6 +531,8 @@ class _Finish:
             self.write(owner=_owner())        # it is this one's to finish now
         while True:
             step, kind = self.rec['step'], self.rec['kind']
+            if self.by == 'mb' and left_to_a_job(self.rec):
+                return self.leave_to_the_next_job()
             if step in ('about-to-stop', 'stopping'):
                 if kind == 'update':
                     # The failed update's data is live under the old code. On to the data from before it.
@@ -544,15 +552,11 @@ class _Finish:
                     _back(self.app, self.rec)
                     self.telling(False, 'Your data was put back as it was.', undone=True)
             elif step == 'in-place':
-                if self.by == 'mb':
-                    return self.leave_to_the_next_job()
                 self.let_go_of_jobs()
                 _reached('6')
                 self.started = _start_mb()
                 self.check(_wait_for_sign_in(self.app) if self.started else '000')
             elif step == 'decided':
-                if waits_for_a_page_check(self.rec) and self.by == 'mb':
-                    return self.leave_to_the_next_job()
                 if self.rec['decision'] == 'keep':
                     self.keep()
                 else:
@@ -566,8 +570,8 @@ class _Finish:
                 raise RestoreError(f'the record names a step this version does not know: {step}')
 
     def leave_to_the_next_job(self):
-        """MB itself, starting, cannot ask for its own sign-in page: the next of its jobs does. It is
-        no longer this one's, so that the job does not wait for MB to end."""
+        """MB itself has put the data back together; the next of its jobs does the rest. It is no longer
+        this one's, so that the job does not wait for MB to end."""
         if self.rec.get('owner', [0])[0] == os.getpid():
             self.write(owner=[0, '', ''])
         return None
@@ -650,12 +654,20 @@ class _Finish:
         if kind == 'update':
             code = self.rec.get('checked') or ''
             started = True
-            if not code and self.by != 'mb':
+            if not code:
                 self.let_go_of_jobs()
                 started = self.started = _start_mb()
                 code = _wait_for_sign_in(self.app) if started else '000'
             if not started:
-                why = "The data from before the update is back in place, but Murphy's Bench did not start. Run: sudo systemctl start murphys-bench"
+                # Said, and kept: done only once MB runs and its page has been asked for. The next start
+                # does that (CodeRabbit on #128).
+                why = ("The data from before the update is back in place, but Murphy's Bench did not start. Run: "
+                       f'sudo {SYSTEMCTL} start murphys-bench. Until it runs, this is not finished.')
+                if self.by != 'restore':
+                    _tell(self.app, 'failed', f'{UNDO_CUT_OFF} {why}', self.rec['safe'])
+                self.rec['message'] = why
+                _write(self.app, self.rec)
+                raise RestoreError("Murphy's Bench could not be started")
             elif code and code != '200':
                 why = f'The data from before the update is back in place, but the sign-in page does not load (HTTP {code}).'
             message = why or 'The data from before the update is back in place.'
@@ -710,7 +722,7 @@ class _Finish:
         rec, app = self.rec, self.app
         self.let_go_of_jobs()
         message, state = rec['message'], rec['state']
-        if rec.get('start') and self.by != 'mb' and not self.started and not _start_mb():
+        if rec.get('start') and not self.started and not _start_mb():
             # Said, and kept: the record goes only once MB runs. The next start finishes it.
             message += (f" Murphy's Bench could not be started: run sudo {SYSTEMCTL} start murphys-bench. Until it "
                         'runs, this restore is not finished.')
@@ -955,7 +967,13 @@ def run(argv):
                 _tell(app, 'failed', f'{why} Nothing was changed.')
             except OSError:
                 pass
-        if work is not None:
+        try:
+            recorded = read(app) is not None
+        except (OSError, ValueError):
+            recorded = True
+        if work is not None and not recorded:
+            # A record that got written although its write was cut off names this folder: it stays for the
+            # next start, which finds nothing changed (CodeRabbit on #128).
             shutil.rmtree(work, ignore_errors=True)
         return 1
     _reached('3')

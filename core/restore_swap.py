@@ -32,11 +32,11 @@ def _let_go(app):
 
 def _passes(app, rec):
     """Nothing to finish here: none, or somebody alive is seeing to it and what is there is whole. Or
-    this is MB itself, starting, on restored data that is whole but not yet checked: it cannot ask
-    for its own sign-in page, so the next of its jobs does that."""
+    this is MB itself, starting, and the data is whole and what is left is not renames: the next of
+    its jobs does that (core/restore.py, left_to_a_job)."""
     if rec is None or restore.attended(app, rec):
         return True
-    return restore.waits_for_a_page_check(rec) and restore.in_the_service() and restore.safe_to_run(app, rec)
+    return restore.left_to_a_job(rec) and restore.in_the_service() and restore.safe_to_run(app, rec)
 
 
 def held_share(app, patience=1800):

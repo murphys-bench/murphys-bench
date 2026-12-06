@@ -351,9 +351,17 @@ if mode == "age":
     old = [name for taken, name, _ in found if taken < time.time() - max(value, 1) * 86400]
 else:
     old = [name for taken, name, _ in found[max(value, 1) - 1:]]
-if just_made.endswith("-incomplete.tar.gz"):
-    complete = next((name for taken, name, incomplete in found if not incomplete), None)
-    old = [name for name in old if name != complete]
+# The newest complete one by when it was taken, the one just made included: a clock set back can make
+# the new one look older than one already there (CodeRabbit on #128).
+m = re.fullmatch(r"mb-backup-(\d{8}-\d{6})([+-]\d{4})?(-incomplete)?\.tar\.gz", just_made)
+if m:
+    try:
+        made = datetime.strptime(m[1] + (m[2] or ""), "%Y%m%d-%H%M%S" + ("%z" if m[2] else "")).timestamp()
+        complete = next((name for taken, name, incomplete in sorted(found + [(made, just_made, bool(m[3]))], reverse=True)
+                         if not incomplete), None)
+        old = [name for name in old if name != complete]
+    except ValueError:
+        pass
 print("\n".join(old))
 ' "$@"
 }
@@ -366,16 +374,19 @@ ship_and_prune(){  # $1=label $2=remote $3=mode $4=value
     step 6
     "$RCLONE_BIN" --config "$RCLONE_CONF" copy "$ARCHIVE" "$remote" \
         && log "$label ok -> $remote" || fail "$label rclone copy failed"
-    # The backup is safe by now. Anything that goes wrong from here leaves extra copies, never
-    # too few, so it is said and does not fail the run.
     step 7
-    if ! names="$("$RCLONE_BIN" --config "$RCLONE_CONF" lsf --files-only --include 'mb-backup-*.tar.gz' "$remote" 2>>"$LOG")" \
-        || ! old="$(printf '%s\n' "$names" | to_prune "$mode" "$value" "$(basename "$ARCHIVE")")"; then
-        warn "could not list the old $label backups, so none were cleared out"
-        return 0
-    fi
+    # Step 6 is to confirm it is there: a listing that fails confirms nothing, so the run fails and the
+    # backup is kept here (CodeRabbit on #128).
+    names="$("$RCLONE_BIN" --config "$RCLONE_CONF" lsf --files-only --include 'mb-backup-*.tar.gz' "$remote" 2>>"$LOG")" \
+        || fail "$label: could not list $remote to confirm the new backup is there, so nothing old was cleared out"
     # It has to be there before anything older goes.
     grep -qxF "$(basename "$ARCHIVE")" <<< "$names" || fail "$label: the new backup is not at $remote after copying it there, so nothing old was cleared out"
+    if ! old="$(printf '%s\n' "$names" | to_prune "$mode" "$value" "$(basename "$ARCHIVE")")"; then
+        # Confirmed there; only clearing out is left. Going wrong from here leaves extra copies, never
+        # too few, so it is said and does not fail the run.
+        warn "could not work out which old $label backups to clear out, so none were"
+        return 0
+    fi
     while read -r name; do
         [ -n "$name" ] || continue
         "$RCLONE_BIN" --config "$RCLONE_CONF" deletefile "$remote/$name" 2>>"$LOG" \

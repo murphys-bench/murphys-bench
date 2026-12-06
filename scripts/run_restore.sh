@@ -73,6 +73,13 @@ fi
 
 write_status running "preparing"
 
+# One that was cut off in the middle first, under the lock this holds: anything below that starts MB's
+# code would otherwise wait on this very lock to finish it (CodeRabbit on #128).
+if [ -e "$APP/logs/restore-swap.json" ]; then
+    WHY="$("$PY" -m core.restore finish --locked 2>&1 >/dev/null)" \
+        || finish failed "An earlier restore was cut off in the middle and could not be put right (${WHY:-see logs/restore.log}). Nothing was changed."
+fi
+
 ARCHIVE="$APP/backups/$NAME"
 
 if [ "$SOURCE" != "local" ]; then

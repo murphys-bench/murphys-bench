@@ -144,6 +144,12 @@ def read_status() -> dict:
     if not status:
         return {}
     if status.get('state') == 'running' and not is_running():
+        try:
+            again = json.loads(status_path().read_text())
+        except Exception:
+            again = status
+        if again.get('state') != 'running':
+            return again                        # it ended between the two reads (CodeRabbit on #128)
         # Cut off while it was still getting ready: had it begun to replace anything, its record would
         # still be there (above).
         full = ' The disk has almost no free space left.' if _disk_full() else ''

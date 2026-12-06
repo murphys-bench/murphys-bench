@@ -400,6 +400,11 @@ fi
 
 # 7) Initialize Django.
 log "running migrations..."
+# A restore cut off in the middle comes before the database is touched, now that there is a Python to
+# finish it with (the check at the top needs one that is already there) (CodeRabbit on #128).
+if [ -e logs/restore-swap.json ]; then
+    "$VENV/python" -m core.restore finish --locked || fail "an earlier restore was cut off in the middle and could not be put right"
+fi
 "$VENV/python" manage.py migrate --noinput || fail "migrate failed"
 log "collecting static files..."
 "$VENV/python" manage.py collectstatic --noinput >/dev/null || fail "collectstatic failed"
