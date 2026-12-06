@@ -223,7 +223,7 @@ Invoice Ninja: a finished work order's priced lines go to Invoice Ninja as a dra
 
 ![Invoice Ninja settings](../screenshots/settings-invoice-ninja.png)
 
-Attachments: upload size limit, blocked file types, and local or S3-compatible storage.
+Attachments: upload size limit and blocked file types.
 
 ![Attachment settings](../screenshots/settings-attachments.png)
 

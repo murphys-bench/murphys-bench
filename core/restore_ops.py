@@ -21,17 +21,23 @@ an arbitrary path.
 from __future__ import annotations
 
 import datetime
+import fcntl
 import json
+import os
 import re
+import secrets
+import shutil
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import backup_ops
 
-# mb_backup.sh writes mb-backup-YYYYMMDD-HHMMSS.tar.gz; update.sh writes
-# preupdate-<ts>.tar.gz; restore.sh's own safety copies live in a directory, not
-# a tarball, so they are not offered here.
-ARCHIVE_RE = re.compile(r'^(mb-backup|preupdate)-\d{8}-\d{6}\.tar\.gz$')
+# mb_backup.sh writes mb-backup-YYYYMMDD-HHMMSS-0800.tar.gz, the server's offset from UTC
+# last (older versions left it out), and -incomplete before .tar.gz when the server had already
+# lost a file the database lists; update.sh writes preupdate-<ts>.tar.gz. The restore's own safety
+# copies live in a directory, not a tarball, so they are not offered here.
+ARCHIVE_RE = re.compile(r'^(mb-backup|preupdate)-(\d{8}-\d{6})([+-]\d{4})?(-incomplete)?\.tar\.gz\Z')
 
 SOURCES = ('local', 'onsite', 'offsite')
 
@@ -66,26 +72,121 @@ def taken_at(name: str):
     name. Returns an aware datetime, or None if it cannot be read.
     """
     from django.utils import timezone
-    m = re.search(r'(\d{8})-(\d{6})\.tar\.gz$', name or '')
+
+    from .shop_time import server_timezone
+    m = ARCHIVE_RE.match(name or '')
     if not m:
         return None
     try:
-        naive = datetime.datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M%S')
+        if m[3]:
+            return datetime.datetime.strptime(m[2] + m[3], '%Y%m%d-%H%M%S%z')
+        naive = datetime.datetime.strptime(m[2], '%Y%m%d-%H%M%S')
     except ValueError:
         return None
-    # mb_backup.sh stamps local server time.
-    return timezone.make_aware(naive, timezone.get_current_timezone())
+    # An older version's name: the server's clock, whatever zone the shop picked in Settings.
+    return timezone.make_aware(naive, server_timezone())
+
+
+def is_incomplete(name: str) -> bool:
+    """Marked so by the backup that made it: the server had already lost a file its database lists."""
+    m = ARCHIVE_RE.match(name or '')
+    return bool(m and m[4])
+
+
+def has_offset(name: str) -> bool:
+    """Whether the name says which zone its time is in. One that doesn't reads wrong if the
+    server's clock has been changed since."""
+    m = ARCHIVE_RE.match(name or '')
+    return bool(m and m[3])
+
+
+FULL = 50 * 1024 * 1024        # free bytes under which the disk is said to be nearly full
+
+
+def _disk_full() -> bool:
+    try:
+        return shutil.disk_usage(_base_dir()).free < FULL
+    except OSError:
+        return False
 
 
 def read_status() -> dict:
     try:
-        return json.loads(status_path().read_text())
+        status = json.loads(status_path().read_text())
     except Exception:
+        status = {}
+    # The lock first: a restore that is finishing removes its record before it lets go, so a record
+    # still there once nobody holds the lock is one that was cut off (CodeRabbit on #128).
+    if not operation_running():
+        record_file = _base_dir() / 'logs' / 'restore-swap.json'
+        try:
+            record = json.loads(record_file.read_text())
+        except FileNotFoundError:
+            record = None
+        except Exception:
+            record = {}
+        if record is not None:
+            # Not finished, and nobody is at it now: MB finishes it at its next start (core/restore.py).
+            # What the record already says, if anything, and where what was live is, if it was kept.
+            full = (' The disk has almost no free space left: free some, and it is finished then.'
+                    if _disk_full() else '')
+            known = record.get('message') or record.get('why') or ''
+            try:
+                if status.get('state') == 'failed' and status_path().stat().st_mtime >= record_file.stat().st_mtime:
+                    # Told after the record was last written (MB could not be started, say): that is newer.
+                    return {**status, 'message': f"{status.get('message', '')}{full}"}
+            except OSError:
+                pass
+            return {'state': 'failed', 'kept': record.get('safe', '') if record.get('kept') else '', 'note': '',
+                    'at': status.get('at', ''),
+                    'message': (f'{known} ' if known else '') + "This restore has not finished. Murphy's Bench "
+                               f'finishes it the next time it or one of its background jobs starts.{full}'}
+    if not status:
         return {}
+    if status.get('state') == 'running' and not is_running():
+        try:
+            again = json.loads(status_path().read_text())
+        except Exception:
+            again = status
+        if again.get('state') != 'running':
+            return again                        # it ended between the two reads (CodeRabbit on #128)
+        if (_base_dir() / 'logs' / 'restore-swap.json').exists():
+            # It wrote its record between the reads, and was cut off: not "nothing was changed".
+            return read_status()
+        # Cut off while it was still getting ready: had it begun to replace anything, its record would
+        # still be there (above).
+        full = ' The disk has almost no free space left.' if _disk_full() else ''
+        status.update(state='failed', kept='', note='', message='It was stopped before it finished getting ready. '
+                                                                f'Nothing was changed.{full}')
+    return status
 
 
 def is_running() -> bool:
-    return read_status().get('state') == 'running' or trigger_path().exists()
+    """Asked for, or under way. The lock and not the status file says which: a restore that is
+    killed leaves the file saying "running" for good, and the button stayed shut with it."""
+    if trigger_path().exists():
+        return True
+    try:
+        state = json.loads(status_path().read_text()).get('state')
+    except Exception:
+        return False
+    return state == 'running' and operation_running()
+
+
+def operation_running() -> bool:
+    """Whether an update, a restore or an install is under way, by the lock their scripts hold
+    from start to finish. Not by a status file, which a crash leaves saying "running"."""
+    try:
+        fd = os.open(backup_ops._logs_dir() / 'operation.lock', os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
 
 
 def _remote_for(site, source: str) -> str:
@@ -103,8 +204,8 @@ def _list_local() -> list[dict]:
     out = []
     for p in d.iterdir():
         if p.is_file() and is_valid_archive_name(p.name):
-            out.append({'source': 'local', 'name': p.name, 'size': p.stat().st_size,
-                        'taken_at': taken_at(p.name)})
+            out.append({'source': 'local', 'name': p.name, 'size': p.stat().st_size, 'incomplete': is_incomplete(p.name),
+                        'taken_at': taken_at(p.name), 'has_offset': has_offset(p.name)})
     return out
 
 
@@ -136,8 +237,8 @@ def _list_remote(site, source: str) -> tuple[list[dict], str]:
     for row in rows:
         name = row.get('Name') or ''
         if is_valid_archive_name(name):
-            out.append({'source': source, 'name': name, 'size': row.get('Size') or 0,
-                        'taken_at': taken_at(name)})
+            out.append({'source': source, 'name': name, 'size': row.get('Size') or 0, 'incomplete': is_incomplete(name),
+                        'taken_at': taken_at(name), 'has_offset': has_offset(name)})
     return out, ''
 
 
@@ -157,8 +258,8 @@ def list_archives(site) -> tuple[list[dict], list[str]]:
         archives.extend(found)
         if err:
             errors.append(err)
-    # Names are timestamped, so a reverse name sort is newest-first.
-    archives.sort(key=lambda a: a['name'], reverse=True)
+    # By the moment, not the name: names from either side of a clock change don't sort.
+    archives.sort(key=lambda a: (a['taken_at'].timestamp() if a['taken_at'] else 0, a['name']), reverse=True)
     return archives, errors
 
 
@@ -169,10 +270,26 @@ def request_restore(source: str, name: str) -> None:
         raise ValueError(f'unknown source: {source!r}')
     if not is_valid_archive_name(name):
         raise ValueError(f'not a backup archive name: {name!r}')
-    if is_running():
-        raise ValueError('a restore is already running')
+    with _claiming():
+        if is_running() or operation_running():
+            raise ValueError('an update, an install or another restore is already running')
+        status_path().write_text(json.dumps({'state': 'requested', 'source': source, 'archive': name}))
+        # Last, and all at once: its appearance is what starts the one-shot, which read an empty
+        # request when the file was created first and filled in after.
+        ready = trigger_path().with_name(f'restore-trigger.{secrets.token_hex(8)}')
+        ready.write_text(json.dumps({'source': source, 'archive': name}))
+        os.replace(ready, trigger_path())
 
-    status_path().write_text(json.dumps({'state': 'requested',
-                                         'source': source, 'archive': name}))
-    # Written last: its appearance is what starts the one-shot.
-    trigger_path().write_text(json.dumps({'source': source, 'archive': name}))
+
+@contextmanager
+def _claiming():
+    """Looking whether one is running and asking for one, as a single step. Two requests in the
+    same moment both saw nothing running, both were written, and either could win."""
+    _logs = backup_ops._logs_dir()
+    _logs.mkdir(parents=True, exist_ok=True)
+    fd = os.open(_logs / 'restore-request.lock', os.O_RDONLY | os.O_CREAT, 0o664)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)

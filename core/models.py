@@ -10,15 +10,19 @@ from django.conf import settings as django_settings
 from django.core.files.storage import FileSystemStorage
 import os
 
+from .storage import NeverReusedNames
+
+from .shop_time import default_time_zone, validate_time_zone
+
 
 def attachment_upload_path(instance, filename):
     ct = instance.content_type
     return f'attachments/{ct.app_label}/{ct.model}/{instance.object_id}/{filename}'
 
 
-class PrivateMediaStorage(FileSystemStorage):
-    """Filesystem storage rooted at PRIVATE_MEDIA_ROOT, which is deliberately
-    OUTSIDE MEDIA_ROOT so nginx's /media/ alias can never serve these files — the
+class PrivateMediaStorage(NeverReusedNames, FileSystemStorage):
+    """Filesystem storage, under names never used twice (core/storage.py), rooted at
+    PRIVATE_MEDIA_ROOT, which is deliberately OUTSIDE MEDIA_ROOT so nginx's /media/ alias can never serve these files — the
     authenticated, authorization-checked download view is the only way to them.
     Location is resolved dynamically (not cached at import) so tests can point it
     at a temp dir via the settings fixture."""
@@ -1918,7 +1922,7 @@ class PaymentChargeAttempt(models.Model):
         return self.sale.sale_number if self.sale_id else self.work_order.work_order_number
 
     def __str__(self):
-        return f'{self.host_number} — {self.get_result_display()} ({self.initiated_at:%Y-%m-%d %H:%M})'
+        return f'{self.host_number} — {self.get_result_display()} ({timezone.localtime(self.initiated_at):%Y-%m-%d %H:%M})'
 
 
 class InvoiceNinjaRequest(models.Model):
@@ -2081,7 +2085,7 @@ class CredentialAccessLog(models.Model):
         ordering = ['-accessed_at']
 
     def __str__(self):
-        return f'{self.user} {self.action} "{self.credential.name}" at {self.accessed_at}'
+        return f'{self.user} {self.action} "{self.credential.name}" at {timezone.localtime(self.accessed_at):%Y-%m-%d %H:%M}'
 
 
 class DeviceCredentialAccessLog(models.Model):
@@ -2110,7 +2114,7 @@ class DeviceCredentialAccessLog(models.Model):
         ordering = ['-accessed_at']
 
     def __str__(self):
-        return f'{self.user} {self.action} credentials on "{self.device.name}" at {self.accessed_at}'
+        return f'{self.user} {self.action} credentials on "{self.device.name}" at {timezone.localtime(self.accessed_at):%Y-%m-%d %H:%M}'
 
 
 class MFAResetLog(models.Model):
@@ -2138,7 +2142,7 @@ class MFAResetLog(models.Model):
 
     def __str__(self):
         who = self.actor or 'CLI break-glass'
-        return f'MFA reset for {self.target} by {who} ({self.source}) at {self.created_at}'
+        return f'MFA reset for {self.target} by {who} ({self.source}) at {timezone.localtime(self.created_at):%Y-%m-%d %H:%M}'
 
 
 def reset_user_mfa(target, actor=None, source='web', note=''):
@@ -2448,11 +2452,6 @@ class LineItem(models.Model):
 class SiteSettings(models.Model):
     """Singleton — site-wide configuration editable from admin."""
 
-    STORAGE_CHOICES = [
-        ('local', 'Local Filesystem'),
-        ('s3', 'S3-Compatible (AWS, B2, MinIO, Wasabi)'),
-    ]
-
     max_attachment_size_mb = models.IntegerField(
         default=25,
         help_text='Maximum file upload size in megabytes.',
@@ -2461,22 +2460,6 @@ class SiteSettings(models.Model):
         default='exe,bat,sh,ps1,cmd,vbs,jar,msi,scr,pif',
         help_text='Comma-separated list of blocked file extensions (without dots).',
     )
-    storage_backend = models.CharField(
-        max_length=10, choices=STORAGE_CHOICES, default='local',
-        help_text='Changing backends requires updating ATTACHMENT_STORAGE_BACKEND in .env and restarting.',
-    )
-    local_storage_path = models.CharField(
-        max_length=500, blank=True,
-        help_text='Override for local storage path. Leave blank to use MEDIA_ROOT.',
-    )
-    s3_bucket_name = models.CharField(max_length=255, blank=True)
-    s3_access_key = models.CharField(max_length=255, blank=True)
-    s3_secret_key = EncryptedCharField(max_length=255, blank=True)
-    s3_endpoint_url = models.CharField(
-        max_length=255, blank=True,
-        help_text='For B2/MinIO/Wasabi. Leave blank for AWS S3.',
-    )
-    s3_region = models.CharField(max_length=50, blank=True)
 
     # Email config
     email_enabled = models.BooleanField(
@@ -2600,6 +2583,10 @@ class SiteSettings(models.Model):
         help_text='City, State ZIP, e.g. Silverton, OR 97381')
     company_phone = models.CharField(max_length=50, blank=True, default='')
     company_email = models.EmailField(blank=True, default='')
+    time_zone = models.CharField(
+        max_length=64, default=default_time_zone, validators=[validate_time_zone],
+        help_text='The zone MB works out dates and times in, e.g. America/Los_Angeles.',
+    )
     company_logo = models.ImageField(
         upload_to='company/', blank=True, null=True,
         help_text='PNG or JPG. Displayed on quotes, receipts, and repair reports.',
@@ -3375,7 +3362,7 @@ class InboundEmailLog(models.Model):
         ]
 
     def __str__(self):
-        return f'{self.from_email} → {self.status} ({self.created_at:%Y-%m-%d %H:%M})'
+        return f'{self.from_email} → {self.status} ({timezone.localtime(self.created_at):%Y-%m-%d %H:%M})'
 
 
 class KBCategory(models.Model):

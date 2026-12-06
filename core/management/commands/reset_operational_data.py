@@ -36,13 +36,14 @@ Attachment FILES are removed only after that transaction commits — otherwise a
 rollback would restore rows whose files had already been deleted from storage.
 NEVER use `manage.py flush` for this — that destroys configuration too.
 """
-from django.core.management.base import BaseCommand
 from django.db import transaction
+
+from core.management.base import ShopTimeCommand
 
 CONFIRM_PHRASE = 'DELETE ALL OPERATIONAL DATA'
 
 
-class Command(BaseCommand):
+class Command(ShopTimeCommand):
     help = 'Delete operational data (clients, tickets, work orders, etc.) while keeping configuration. Dry-run by default.'
 
     def add_arguments(self, parser):

@@ -42,7 +42,8 @@
 #                      seeded with obviously-fake demo data (see below) so the app
 #                      is usable immediately; pass this if you'd rather begin empty.
 #   --skip-tests      don't run the pytest smoke check at the end
-#   --noinput         non-interactive: skip the createsuperuser prompt
+#   --noinput         non-interactive: skip the createsuperuser prompt, and keep the
+#                      server's time zone instead of asking for the shop's
 #   ALLOWED_HOSTS=..  comma list for .env (default: localhost,127.0.0.1, plus every
 #                      address this box answers on — auto-detected — unless you
 #                      override it)
@@ -166,6 +167,18 @@ if [ ! -f manage.py ]; then
     scripts/install.sh"
 fi
 
+# One install, update or restore at a time: re-running this on a live shop migrates its database.
+if command -v flock >/dev/null; then
+    mkdir -p logs
+    [ -e logs/operation.lock ] || : > logs/operation.lock
+    exec 7<logs/operation.lock
+    flock -n 7 || fail "an update or a restore is running. Nothing was changed. Try again when it has finished."
+    OPLOCK=1
+    if [ -e logs/restore-swap.json ] && [ -x "$VENV/python" ]; then
+        "$VENV/python" -m core.restore finish --locked || fail "an earlier restore was cut off in the middle and could not be put right"
+    fi
+fi
+
 # 0) Preflight.
 command -v git >/dev/null || fail "git not installed"
 if [ "$SKIP_APT" = 0 ]; then
@@ -251,10 +264,88 @@ fi
 log "installing Python dependencies..."
 "$VENV/pip" install --upgrade -q pip || fail "pip self-upgrade failed"
 "$VENV/pip" install -q -r requirements.txt || fail "pip install -r requirements.txt failed"
+# A restore cut off in the middle comes before anything here is made or touched (its folders, .env, the
+# database), now that there is a Python to finish it with: the check at the top needs one that is
+# already there. Only under the lock (CodeRabbit on #128).
+if [ -e logs/restore-swap.json ]; then
+    [ "${OPLOCK:-0}" = 1 ] || fail "an earlier restore was cut off in the middle, and finishing it needs flock (Ubuntu package util-linux)"
+    "$VENV/python" -m core.restore finish --locked || fail "an earlier restore was cut off in the middle and could not be put right"
+fi
 
 # 4) Runtime directories the app writes to (logs/ is required at startup).
 mkdir -p logs media protected backups
 log "runtime dirs ready (logs media protected backups)"
+
+# The shop's time zone. It goes in three places that have to agree, or someone reading a
+# log has to convert times: .env (where MB starts), and this server's clock, which Linux's
+# logs, MB's scripts and the backup schedule go by. Ubuntu Server can finish its own setup
+# without asking and leave the clock on UTC, so a new install asks here.
+#
+# A zone has to be one Python can load: a name it can't stops Django from starting at all.
+valid_timezone() {
+    "$VENV/python" -c 'import sys, zoneinfo; zoneinfo.ZoneInfo(sys.argv[1])' "$1" 2>/dev/null
+}
+
+# What this server is on now. UTC if nothing usable.
+detect_timezone() {
+    local tz
+    for tz in \
+        "$(timedatectl show -p Timezone --value 2>/dev/null || true)" \
+        "$(cat /etc/timezone 2>/dev/null || true)" \
+        "$(readlink -f /etc/localtime 2>/dev/null | sed -n 's#.*/zoneinfo/##p' || true)"; do
+        [ -n "$tz" ] || continue
+        if valid_timezone "$tz"; then
+            printf '%s' "$tz"
+            return 0
+        fi
+    done
+    printf 'UTC'
+}
+
+# Sets SHOP_TZ. Enter keeps the server's zone; --noinput and a closed stdin do the same.
+choose_timezone() {
+    local answer
+    SHOP_TZ="$(detect_timezone)"
+    if [ "$NOINPUT" = 1 ]; then return 0; fi
+    cat <<TZMENU
+
+What time zone is the shop in? Murphy's Bench, its backups and this server's clock
+will all use it.
+
+  1) Eastern     3) Mountain    5) Pacific    7) Hawaii
+  2) Central     4) Arizona     6) Alaska
+
+Anywhere else: type the name, such as Europe/London. "timedatectl list-timezones"
+lists them all. Press Enter to keep what this server is on now: ${SHOP_TZ}
+
+TZMENU
+    while true; do
+        read -r -p "Time zone [${SHOP_TZ}]: " answer || { echo; return 0; }
+        case "$answer" in
+            '') return 0 ;;
+            1) answer=America/New_York ;;
+            2) answer=America/Chicago ;;
+            3) answer=America/Denver ;;
+            4) answer=America/Phoenix ;;
+            5) answer=America/Los_Angeles ;;
+            6) answer=America/Anchorage ;;
+            7) answer=Pacific/Honolulu ;;
+        esac
+        if valid_timezone "$answer"; then SHOP_TZ="$answer"; return 0; fi
+        echo "  \"$answer\" is not a time zone this server knows. Try again."
+    done
+}
+
+# Put the server's clock on the shop's zone. Not worth failing an install over: MB works
+# either way, and Settings keeps showing this same command until it is done.
+set_server_clock() {
+    if [ "$SHOP_TZ" = "$(detect_timezone)" ]; then return 0; fi
+    if sudo timedatectl set-timezone "$SHOP_TZ"; then
+        log "server clock set to $SHOP_TZ"
+    else
+        log "WARNING: could not set this server's clock. Logs and scheduled backups will not be on the shop's time until you run: sudo timedatectl set-timezone $SHOP_TZ"
+    fi
+}
 
 # 5) .env — create with generated keys if absent; NEVER clobber an existing one.
 if [ -f .env ]; then
@@ -270,6 +361,8 @@ else
     DEFAULT_HOSTS="localhost,127.0.0.1"
     [ -n "$LAN_IPS" ] && DEFAULT_HOSTS="${DEFAULT_HOSTS},${LAN_IPS}"
     ENV_HOSTS="${ALLOWED_HOSTS:-$DEFAULT_HOSTS}"
+    choose_timezone
+    set_server_clock
     ENV_STAMP="$(date '+%F %T')"
     cat > .env <<ENVEOF
 # Murphy's Bench environment — generated by scripts/install.sh on ${ENV_STAMP}.
@@ -278,7 +371,8 @@ DEBUG=False
 SECRET_KEY=${SECRET_KEY}
 FIELD_ENCRYPTION_KEY=${FERNET_KEY}
 ALLOWED_HOSTS=${ENV_HOSTS}
-TIMEZONE=America/Los_Angeles
+# Only the zone the shop starts in. After that it is changed in Settings > Company.
+TIMEZONE=${SHOP_TZ}
 
 # Database: SQLite (a file at db.sqlite3 — no DB server needed). This is the
 # only supported database; there is no DB_ENGINE switch.
@@ -309,6 +403,7 @@ TRUST_PROXY_HEADERS=False
 ENVEOF
     chmod 600 .env
     log ".env created (chmod 600)"
+    log "time zone: ${SHOP_TZ} (change it later in Settings > Company)"
 fi
 
 # 7) Initialize Django.

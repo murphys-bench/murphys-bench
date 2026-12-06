@@ -7,20 +7,20 @@ tables hold, which is what makes re-running the installer on a live shop safe.
 
 Idempotent: the first stamp wins, so a later re-run never moves the date.
 """
-from django.core.management.base import BaseCommand
 from django.utils import timezone
 
+from core.management.base import ShopTimeCommand
 from core.models import SiteSettings
 
 
-class Command(BaseCommand):
+class Command(ShopTimeCommand):
     help = 'Mark this install as initialised (blocks demo-data seeding from here on).'
 
     def handle(self, *args, **options):
         site = SiteSettings.get()
         if site.install_initialized_at:
             self.stdout.write(
-                f'Already marked initialised on {site.install_initialized_at:%Y-%m-%d}.'
+                f'Already marked initialised on {timezone.localtime(site.install_initialized_at):%Y-%m-%d}.'
             )
             return
 

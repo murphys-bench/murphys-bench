@@ -17,8 +17,11 @@ APP="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENV="$APP/venv/bin"
 cd "$APP"
 
-log()  { echo "$(date '+%F %T') update: $*"; }
-fail() { echo "UPDATE FAILED: $*" >&2; exit 1; }
+# With the offset from UTC, so Settings can show the line in the shop's time.
+log()  { echo "$(date '+%F %T %z') update: $*"; }
+# Only before anything has changed. Exit 3 says so to the Update panel; 1 is an update that was
+# rolled back, 2 one that could not be.
+fail() { echo "UPDATE FAILED: $*" >&2; exit 3; }
 
 # manual_abort: rollback itself failed — the worst case. Tell the human exactly
 # how to recover by hand, with the backup that can restore the DB.
@@ -29,7 +32,7 @@ manual_abort() {
     echo "  Recover by hand:" >&2
     echo "    cd $APP && git checkout --force $PREV && $VENV/pip install -r requirements.txt \\" >&2
     echo "      && $VENV/python manage.py collectstatic --noinput \\" >&2
-    echo "      && RESTORE_YES=1 scripts/restore.sh $BACKUP_TARBALL" >&2
+    echo "      && RESTORE_YES=1 scripts/restore.sh $BACKUP_TARBALL --accept-unreadable" >&2
     exit 2
 }
 
@@ -42,21 +45,37 @@ rollback() {
         echo "  Pre-update backup: $BACKUP_TARBALL ; previous code: $PREV ($PREV_VER)" >&2
         echo "  Recover: cd $APP && git checkout --force $PREV && $VENV/pip install -r requirements.txt \\" >&2
         echo "    && $VENV/python manage.py collectstatic --noinput \\" >&2
-        echo "    && RESTORE_YES=1 scripts/restore.sh $BACKUP_TARBALL" >&2
+        echo "    && RESTORE_YES=1 scripts/restore.sh $BACKUP_TARBALL --accept-unreadable" >&2
         exit 1
     fi
     log "UPDATE FAILED ($why) — AUTO-ROLLING BACK to $PREV ($PREV_VER)..."
     git checkout --force --quiet "$PREV"                          || manual_abort "git checkout $PREV"
     "$VENV/pip" install -q -r requirements.txt                    || manual_abort "pip install"
     "$VENV/python" manage.py collectstatic --noinput >/dev/null   || manual_abort "collectstatic"
-    # restore.sh restores the DB (+ protected/ + media/), restarts, and health-checks.
-    RESTORE_YES=1 "$APP/scripts/restore.sh" "$BACKUP_TARBALL"     || manual_abort "DB restore"
+    # restore.sh restores the DB (+ protected/ + media/), restarts, and health-checks. It is this
+    # box's own data from minutes ago: a password that was unreadable then is no reason to stop.
+    MB_OPERATION_FD=7 MB_OPERATION_BY=update RESTORE_YES=1 "$APP/scripts/restore.sh" "$BACKUP_TARBALL" --keep-env --accept-unreadable \
+        || manual_abort "DB restore"
     log "ROLLED BACK to $PREV ($PREV_VER) and verified healthy. Original failure: $why"
     exit 1
 }
 
 [ -f manage.py ] || fail "no manage.py in $APP — wrong directory?"
 command -v git >/dev/null || fail "git not installed"
+
+# One update, restore or install at a time, from here until this script ends, a rollback
+# included: rollback() hands this open file to restore.sh, which needs the same lock.
+command -v flock >/dev/null || fail "flock not found (Ubuntu package util-linux). NOTHING HAS BEEN CHANGED."
+mkdir -p logs
+[ -e logs/operation.lock ] || : > logs/operation.lock
+# exec ends the script outright on a file it cannot open, before fail can say nothing changed.
+[ -r logs/operation.lock ] || fail "logs/operation.lock cannot be read. NOTHING HAS BEEN CHANGED. It should belong to the user Murphy's Bench runs as."
+exec 7<logs/operation.lock
+flock -n 7 || fail "a restore, an install or another update is running. NOTHING HAS BEEN CHANGED. Try again when it has finished."
+# A restore that was cut off in the middle comes first: what is live may be a mix.
+if [ -e logs/restore-swap.json ]; then
+    "$VENV/python" -m core.restore finish --locked || fail "an earlier restore was cut off in the middle and could not be put right. NOTHING HAS BEEN CHANGED."
+fi
 
 # 0) PRE-FLIGHT: never begin an update we cannot finish OR undo.
 #
@@ -159,7 +178,7 @@ done
 #    deletes the local copy). --staging-only builds a verified local tarball and
 #    keeps it, needing no configured destination. If this fails, nothing changed.
 log "snapshotting before update (rollback point)..."
-BACKUP_TARBALL="$APP/backups/preupdate-$(date +%Y%m%d-%H%M%S).tar.gz"
+BACKUP_TARBALL="$APP/backups/preupdate-$(date +%Y%m%d-%H%M%S%z).tar.gz"
 "$APP/scripts/mb_backup.sh" --staging-only "$BACKUP_TARBALL" \
     || fail "pre-update snapshot failed — aborting, nothing was changed"
 [ -f "$BACKUP_TARBALL" ] || fail "could not create the pre-update rollback tarball — aborting before any change"
