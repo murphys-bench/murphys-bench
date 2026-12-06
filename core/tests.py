@@ -24464,8 +24464,8 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
         said = run.stdout + run.stderr
         if how in ('kill', 'power') and run.returncode != -9:
             wrong.append(f'it was not cut off: {run.returncode}')         # CodeRabbit on #128
-        if how == 'share' and not (one.app / 'logs' / 'test-share.pid').exists():
-            wrong.append('no program took a share')
+        if how == 'share' and not (one.app / 'logs' / 'test-share.ready').exists():
+            wrong.append('no program took a share')            # written once it holds it (CodeRabbit on #128)
         record = restore.read(one.app)
         state = one.looks()
         if record is not None and state not in ('live', 'restored') and restore.safe_to_run(one.app, record):
@@ -24481,11 +24481,13 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
         if how == 'power':
             with open(one.folder / 'service', 'a') as f:
                 f.write('stop\n')                       # down with the power
-            before_boot = restore.read(one.app)
+            before_boot, told_before = restore.read(one.app), _status(one)
             booted = one.python('-c', 'import core.restore as r; r.in_the_service = lambda: True; '
                                       'from core.restore_swap import before_anything_opens_the_database as b; b(".")')
             if before_boot is not None and restore.read(one.app) is None:
                 wrong.append('MB itself, starting, finished it: only a job may (Mike, Dec 5)')
+            if _status(one) != told_before:
+                wrong.append(f'MB itself, starting, told the panel: {_status(one)}')   # CodeRabbit on #128
             if booted.returncode == 0:
                 if one.looks() not in ('live', 'restored') or not restore.safe_to_run(one.app, restore.read(one.app)):
                     wrong.append(f'MB started at boot on {one.looks()}')
@@ -25649,7 +25651,7 @@ def test_only_work_done_after_the_check_keeps_the_restored_data(server, when):
             'echo "$verb" >> "$MB_TEST/service"\n')
     run, out = server.restore()
     status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
-    assert server.service()[-1] == 'start' and status['state'] == 'failed', out
+    assert run.returncode != 0 and server.service()[-1] == 'start' and status['state'] == 'failed', out
     if when == 'while it is checked':
         assert 'Your data was put back as it was' in out and server.looks() == 'live', out
         assert server.safe() == [] and 'put back' in status['message']
@@ -25956,6 +25958,17 @@ def test_the_scripts_never_read_a_setting_that_may_be_unset_without_a_default():
     assert not bad, bad
 
 
+def test_a_backup_runs_with_none_of_the_test_settings_set(server):
+    """And the run itself, as on every real server (CodeRabbit on #128). Linux's bash is the one that
+    stops on an unset variable; CI runs this there."""
+    import subprocess
+    env = {k: v for k, v in server.env().items() if not k.startswith(('MB_BACKUP_TEST', 'MB_RESTORE_TEST'))}
+    out = server.folder / 'plain.tar.gz'
+    run = subprocess.run(['bash', str(server.app / 'scripts' / 'mb_backup.sh'), '--staging-only', str(out)],
+                         cwd=server.app, env=env, capture_output=True, text=True, timeout=180)
+    assert run.returncode == 0 and out.exists(), run.stdout + run.stderr
+
+
 @pytest.fixture
 def keeps_signals():
     """restore.run takes over Ctrl-C and the like for its own process; this one is pytest's (CodeRabbit on #128)."""
@@ -25998,14 +26011,17 @@ def test_a_damaged_prepared_database_is_never_put_in_place(server, monkeypatch):
     from core import restore
     work, _ = _left_at(server, 'about-to-stop', kind='update')
     (work / 'new' / 'db.sqlite3').write_bytes(b'\0' * 4096)
-    monkeypatch.setattr(restore, '_service', lambda verb: True)
+    asked = []
+    monkeypatch.setattr(restore, '_service', lambda verb: asked.append(verb) or True)
     with pytest.raises(restore.RestoreError, match='damaged'):
         restore.finish(server.app, restore.read(server.app), 'job')
+    assert 'start' not in asked, asked                    # CodeRabbit on #128
     assert restore.read(server.app)['step'] == 'about-to-stop' and server.looks() == 'live'
     assert not restore.safe_to_run(server.app, restore.read(server.app))
 
 
-def test_an_update_undo_finished_by_mb_itself_is_checked_by_the_next_job(server):
+@pytest.mark.parametrize('page', ['200', '503'])
+def test_an_update_undo_finished_by_mb_itself_is_checked_by_the_next_job(server, page):
     """Found on the test server: after the power cut, MB itself put the data from before the update back
     as it started, and said it was done without anyone asking for the sign-in page."""
     import sys
@@ -26026,13 +26042,16 @@ def test_an_update_undo_finished_by_mb_itself_is_checked_by_the_next_job(server)
         assert not (server.app / 'logs' / 'restore-status.json').exists(), 'it said it was done'
         with open(server.folder / 'service', 'a') as f:
             f.write('start\n')                      # MB, up
+        (server.folder / 'answer').write_text(f'printf {page}\n')
         server.recover()                            # the next of its jobs, while MB runs
     finally:
         mb.kill()
         mb.wait()
     status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
-    assert restore.read(server.app) is None and status['state'] == 'succeeded', status
-    assert 'before the update is back' in status['message']
+    # It goes by what the page answers (CodeRabbit on #128); an update's undo never goes back either way.
+    assert restore.read(server.app) is None and server.looks() == 'restored'
+    assert status['state'] == ('succeeded' if page == '200' else 'failed'), status
+    assert 'before the update is back' in status['message'] and (page == '200' or '503' in status['message'])
 
 
 def test_restored_data_that_cannot_be_read_is_kept_not_put_back(server, monkeypatch):
@@ -26055,13 +26074,17 @@ def test_the_sign_in_check_asks_the_app_directly_only_past_a_redirect(tmp_path, 
     import subprocess
     from core import restore
     (tmp_path / '.env').write_text('ALLOWED_HOSTS=shop.example\n')
-    answers = iter([web, app])
+    asked = []
 
     def run(args, **kwargs):
-        out = '' if args[0] == 'systemctl' else next(answers)
-        return subprocess.CompletedProcess(args, 0, stdout=out, stderr='')
+        if args[0] == 'systemctl':
+            return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
+        where = 'web' if 'http://127.0.0.1/account/login/' in args else 'app'
+        asked.append(where)
+        return subprocess.CompletedProcess(args, 0, stdout=web if where == 'web' else app, stderr='')
     monkeypatch.setattr(restore.subprocess, 'run', run)
     assert restore.sign_in_page(tmp_path) == says
+    assert asked == (['web', 'app'] if web in ('301', '000') else ['web'])
 
 
 def test_a_backup_whose_destination_cannot_be_listed_fails_and_clears_nothing(server):
@@ -26100,14 +26123,26 @@ def test_the_restore_button_finishes_a_cut_off_restore_under_its_own_lock(server
     import subprocess
     import time
     from core import restore
+    made = server.python('manage.py', 'shell', '-c', 'from core.models import SiteSettings; s = SiteSettings.get(); '
+                         's.backup_offsite_enabled = True; s.backup_s3_bucket = "b"; s.save()')
+    assert made.returncode == 0, made.stderr
+    # Last: anything of MB's that runs after this finishes it (that command would have).
     _left_at(server, 'about-to-stop')
     restore._write(server.app, {**restore.read(server.app), 'step': 'stopping'})
+    # Looking up the destination notes what the panel says meanwhile (CodeRabbit on #128: it showed the
+    # old one's end).
+    import shlex
+    import sys
+    python = server.app / 'venv' / 'bin' / 'python'
+    python.write_text('#!/bin/bash\ncase "$2" in *remote_target*) cp "$MB_TEST/app/logs/restore-status.json" "$MB_TEST/while" ;; esac\n'
+                      f'exec {shlex.quote(sys.executable)} "$@"\n')
     (server.app / 'logs' / 'restore-trigger').write_text(json.dumps({'source': 'offsite', 'archive': server.archive.name}))
     began = time.monotonic()
     subprocess.run(['bash', str(server.app / 'scripts' / 'run_restore.sh')], cwd=server.app, env=server.env(),
                    capture_output=True, text=True, timeout=300)
     assert time.monotonic() - began < 60, 'it waited on its own lock'
     assert restore.read(server.app) is None
+    assert json.loads((server.folder / 'while').read_text())['state'] == 'running'
     assert 'cut off in the middle' in (server.app / 'logs' / 'restore.log').read_text()
 
 
@@ -26161,4 +26196,25 @@ def test_the_installer_finishes_a_cut_off_restore_before_it_migrates():
     it with, and the installer went on to migrate the database a cut-off restore had left."""
     src = (_repo_root() / 'scripts' / 'install.sh').read_text()
     finish = src.rindex('"$VENV/python" -m core.restore finish --locked')
-    assert src.index('"$VENV/pip" install -q -r requirements.txt') < finish < src.index('"$VENV/python" manage.py migrate --noinput')
+    # After its Python is ready, before it makes the folders or .env (CodeRabbit on #128), and under the lock.
+    assert src.index('"$VENV/pip" install -q -r requirements.txt') < finish < src.index('mkdir -p logs media protected backups')
+    assert src.rindex('[ "${OPLOCK:-0}" = 1 ]', 0, finish) > src.index('"$VENV/pip" install -q -r requirements.txt')
+
+
+
+def test_the_panel_does_not_say_nothing_changed_once_a_record_appears(tmp_path):
+    """CodeRabbit on #128: between its two reads a restore wrote its record and was cut off; the panel
+    still said nothing was changed."""
+    from unittest.mock import patch
+    from core import restore_ops
+    (tmp_path / 'logs').mkdir()
+    (tmp_path / 'logs' / 'restore-status.json').write_text(json.dumps({'state': 'running', 'message': 'restoring'}))
+
+    def cut_off_meanwhile():
+        (tmp_path / 'logs' / 'restore-swap.json').write_text(json.dumps({'kind': 'restore', 'step': 'swapping'}))
+        return False
+    with patch.object(restore_ops.backup_ops, '_base_dir', lambda: tmp_path), \
+            patch.object(restore_ops.backup_ops, '_logs_dir', lambda: tmp_path / 'logs'), \
+            patch.object(restore_ops, 'is_running', cut_off_meanwhile):
+        status = restore_ops.read_status()
+    assert 'Nothing was changed' not in status['message'] and 'not finished' in status['message'], status

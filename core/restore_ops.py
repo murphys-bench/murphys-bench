@@ -150,6 +150,9 @@ def read_status() -> dict:
             again = status
         if again.get('state') != 'running':
             return again                        # it ended between the two reads (CodeRabbit on #128)
+        if (_base_dir() / 'logs' / 'restore-swap.json').exists():
+            # It wrote its record between the reads, and was cut off: not "nothing was changed".
+            return read_status()
         # Cut off while it was still getting ready: had it begun to replace anything, its record would
         # still be there (above).
         full = ' The disk has almost no free space left.' if _disk_full() else ''

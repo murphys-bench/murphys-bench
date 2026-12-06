@@ -82,6 +82,8 @@ if [ -e "$APP/logs/restore-swap.json" ] && ! WHY="$("$PY" -m core.restore finish
     fi
     finish failed "An earlier restore was cut off in the middle and could not be finished (${WHY:-see logs/restore.log}). This restore did not start."
 fi
+# Finishing it told the panel how that one ended; this one is under way (CodeRabbit on #128).
+write_status running "preparing"
 
 ARCHIVE="$APP/backups/$NAME"
 
