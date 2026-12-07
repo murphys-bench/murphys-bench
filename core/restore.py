@@ -380,7 +380,8 @@ _REACHED = set()
 def _reached(step):
     """For the tests and the test server only: MB_RESTORE_TEST_CUT=STEP:HOW cuts this run off when it
     reaches that step. kill (or power): gone at once. disk: every write from here on fails. share: a program
-    takes a share of the maintenance lock and keeps it. pause: waits, for the power to be cut.
+    takes a share of the maintenance lock and keeps it. pause: waits, for the power to be cut, or
+    goes on once logs/test-paused is removed.
     MB_RESTORE_TEST_STEPS=FILE lists the steps a run reaches, so that the tests cut every one."""
     if step in _REACHED:
         return
@@ -410,8 +411,10 @@ def _reached(step):
         while not ready.exists() and time.monotonic() < until:
             time.sleep(0.05)
     elif how == 'pause':
-        (APP / 'logs' / 'test-paused').write_text(step)
-        time.sleep(3600)
+        paused, until = APP / 'logs' / 'test-paused', time.monotonic() + 3600
+        paused.write_text(step)
+        while paused.exists() and time.monotonic() < until:         # removed: it goes on
+            time.sleep(0.2)
 
 
 # ── Steps 5 and 8: the renames ────────────────────────────────────────────────
