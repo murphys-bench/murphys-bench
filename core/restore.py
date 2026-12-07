@@ -22,9 +22,10 @@ takes it. The plan behind it is mb-docs/plans/backup-and-restore.md; the numbers
 The record, logs/restore-swap.json, is the only memory: nothing that matters lives in a variable.
 Whoever finds it carries on from the step it names, with `finish`, which is the table in section 4
 of the plan: this program itself after anything goes wrong, or the next part of MB to start
-(core/restore_swap.py hands it over). A record is removed only once MB runs, its page has been asked
-for (and loads, if the panel is to say the restore worked), and the panel has been told; never
-because a write failed. Found at "checking" with nothing decided, a restore is kept: people may
+(core/restore_swap.py hands it over). A record is removed only once the panel has been told and, for
+every ending where MB should run, MB runs and its page has been asked for (and loads, if the panel is
+to say the restore worked); never because a write failed. MB that was down before a restore that
+changed nothing is left down, and its page is not asked for. Found at "checking" with nothing decided, a restore is kept: people may
 already have worked in it (Mike, Dec 5).
 
 Standard library only, and no Django: it runs before settings are loaded, and it replaces the

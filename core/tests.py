@@ -24889,9 +24889,10 @@ def test_an_update_that_undoes_itself_stays_on_the_data_from_before_it(server):
                          cwd=server.app, env=server.env(), capture_output=True, text=True, timeout=120)
     assert 'under the lock of the update' in run.stdout
     assert run.returncode != 0 and server.looks() == 'restored', run.stdout
-    assert "is back in place, but Murphy's Bench did not start. Run: sudo" in run.stderr
-    # Kept until MB runs and its page is asked for. When it can start, the next job finishes it.
-    assert json.loads((server.app / 'logs' / 'restore-swap.json').read_text())['step'] == 'decided'
+    assert 'The data from before the update is back in place.' in run.stderr
+    assert "Murphy's Bench could not be started: run sudo" in run.stderr, run.stderr
+    # Kept until MB runs and its page is asked for (Mike, Dec 7). When it can start, the next job finishes it.
+    assert json.loads((server.app / 'logs' / 'restore-swap.json').read_text())['step'] == 'telling'
     (server.stubs / 'sudo').write_text('#!/bin/bash\necho "${@: -2:1}" >> "$MB_TEST/service"\n')
     server.recover()
     assert not (server.app / 'logs' / 'restore-swap.json').exists() and server.service()[-1] == 'start'
@@ -25629,7 +25630,11 @@ def test_whoever_waits_knows_a_restore_from_somebody_putting_it_right(tmp_path, 
         rec = _swap_record(root, 'restore')
         rec['owner'] = [os.getpid(), restore._boot()]
         restore._Finish(root, rec, 'restore').swap()
-        # The restore itself is alive, and what is there is whole: go on.
+        # Swapped but not yet written down as being checked: nothing may open it, so wait (decision 4).
+        with pytest.raises(restore.RestoreError):
+            restore.recover_if_needed(root, patience=0.2)
+        # The restore itself is alive, has written "checking", and what is there is whole: go on.
+        restore._write(root, {**restore.read(root), 'step': 'checking'})
         assert restore.recover_if_needed(root, patience=0.2) is None
         # It is dead, so whoever has the lock may be about to take it all back: wait.
         rec = restore.read(root)
@@ -25781,7 +25786,8 @@ def test_after_a_power_cut_mb_starting_does_not_lock_out_the_job_that_finishes_i
         'time.sleep(900)')], cwd=server.app, env=server.env(), stdout=subprocess.PIPE, text=True)
     try:
         assert _line_within(mb.stdout, 'MB IS RUNNING', 60)
-        assert restore.read(server.app)['step'] == 'in-place', 'MB cannot ask itself for its page'
+        # MB writes "checking" before it opens the data, and leaves the page to the job (decision 5).
+        assert restore.read(server.app)['step'] == 'checking', 'MB cannot ask itself for its page'
         began = time.monotonic()
         run = server.python('manage.py', 'check_sla_overdue')
         assert run.returncode == 0 and '[SLA]' in run.stdout, run.stdout + run.stderr
@@ -25814,8 +25820,9 @@ def test_recovery_decides_by_the_record_it_reads_under_the_lock(server, monkeypa
             probe.close()
         return rec if held or rec is None else {**rec, 'step': 'swapping'}
     monkeypatch.setattr(restore, 'read', older_unless_locked)
-    monkeypatch.setattr(restore, '_service', lambda verb: True)
-    _track_running(monkeypatch, restore)
+    asked = []
+    monkeypatch.setattr(restore, '_service', lambda verb: asked.append(verb) or True)
+    _track_running(monkeypatch, restore, running=True)    # MB is up on the restored data (CodeRabbit CLI)
     monkeypatch.setattr(restore, 'sign_in_page', lambda app: '200')
     mb = open(server.app / 'logs' / 'maintenance.lock')
     fcntl.flock(mb, fcntl.LOCK_SH)                         # MB, running on the restored data
@@ -25823,6 +25830,7 @@ def test_recovery_decides_by_the_record_it_reads_under_the_lock(server, monkeypa
         restore.recover_if_needed(server.app, patience=1)
     finally:
         mb.close()
+    assert 'stop' not in asked, 'a running MB is never stopped (a start of a running one changes nothing)'
     assert read(server.app) is None and server.looks() == 'restored'
 
 
@@ -25917,11 +25925,13 @@ def test_mb_starting_on_restored_data_not_yet_checked_writes_checking_first(serv
             'from core.restore_swap import before_anything_opens_the_database as b; b(".")')
     logs = server.app / 'logs'
     if disk == 'full':
-        logs.chmod(0o555)                                               # the record cannot be written
-        try:
-            booted = server.python('-c', boot)
-        finally:
-            logs.chmod(0o755)
+        # The disk fills just as "checking" is written (CodeRabbit CLI: a real ENOSPC, not a read-only folder).
+        full = ('import errno, os; import core.restore as r; w = r._write\n'
+                'def _write(app, rec):\n'
+                '    if rec.get("step") == "checking": raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))\n'
+                '    return w(app, rec)\n'
+                'r._write = _write\n')
+        booted = server.python('-c', full + boot)
         assert booted.returncode != 0 and 'is not starting' in booted.stderr, booted.stdout + booted.stderr
         assert restore.read(server.app)['step'] == 'in-place'
         return
@@ -25950,7 +25960,6 @@ def test_recovery_never_waits_on_a_running_mb(server, monkeypatch, step, renames
     the panel. Renames still to make: MB is stopped first, then waited for (decision 6). The same at
     step 5."""
     import fcntl
-    import time
     from core import restore
     app = server.app
     if step == 'putting-back':
@@ -25982,18 +25991,24 @@ def test_recovery_never_waits_on_a_running_mb(server, monkeypatch, step, renames
     monkeypatch.setattr(restore, '_service', service)
     _track_running(monkeypatch, restore, running=True)
     monkeypatch.setattr(restore, 'sign_in_page', lambda app: '500' if step == 'putting-back' else '200')
+    monkeypatch.setattr(restore, '_invocation', lambda: 'the-same-run')     # no systemd here (CodeRabbit CLI)
+    alone, waited = restore._Finish.alone, []
+
+    def tracked_alone(self, wait=None):
+        waited.append(True)
+        return alone(self, wait)
+    monkeypatch.setattr(restore._Finish, 'alone', tracked_alone)
     monkeypatch.setenv('RESTORE_JOB_WAIT', '2')
     monkeypatch.setenv('RESTORE_TRIES', '1')
-    began = time.monotonic()
     try:
         state, message = restore.recover_if_needed(app, patience=5)
     finally:
         mb.close()
     assert restore.read(app) is None and server.looks() == 'live' and 'put back' in message, message
     if renames == 'all made':
-        assert 'stop' not in asked and time.monotonic() - began < 1.5, (asked, time.monotonic() - began)
+        assert 'stop' not in asked and not waited, (asked, waited)
     else:
-        assert asked[0] == 'stop' and asked[-1] == 'start', asked
+        assert asked[0] == 'stop' and asked[-1] == 'start' and waited, (asked, waited)
     if step == 'putting-back':
         # Put back, and the page still does not load: said, and finished, so that the shop can restore
         # again (Mike, Dec 7).
@@ -26159,7 +26174,8 @@ def test_a_restore_cut_off_before_mb_stopped_is_finished_without_waiting_for_mb(
             f.write(f'{verb}\n')
         return True
     monkeypatch.setattr(restore, '_service', service)
-    _track_running(monkeypatch, restore)
+    _track_running(monkeypatch, restore, running=True)
+    monkeypatch.setattr(restore, 'sign_in_page', lambda app: '200')     # step 9 asks it (Mike, Dec 7)
     began = time.monotonic()
     try:
         state, message = restore.recover_if_needed(server.app, patience=5)
@@ -26167,7 +26183,8 @@ def test_a_restore_cut_off_before_mb_stopped_is_finished_without_waiting_for_mb(
         worker.close()
     assert time.monotonic() - began < 10, 'it waited for MB to let go'
     assert state == 'failed' and 'Nothing was changed' in message and restore.read(server.app) is None
-    assert server.looks() == 'live' and server.service()[-1] == 'start' and server.safe() == []
+    # MB was never stopped or started: it was up, and stays up.
+    assert server.looks() == 'live' and server.service() == ['start'] and server.safe() == []
 
 
 def test_a_long_run_of_dots_still_fits_with_its_random_part():
@@ -26218,7 +26235,9 @@ def test_mb_never_runs_on_data_that_is_about_to_be_taken_back(tmp_path, monkeypa
     rec = _swap_record(root, 'restore')
     restore._Finish(root, rec, 'restore').swap()
     rec = restore.read(root)
-    assert restore.whole(root, rec) == 'restored' and restore.safe_to_run(root, rec)
+    # Swapped and written `in-place`, not yet `checking`: MB may not open it yet (decision 4).
+    assert restore.whole(root, rec) == 'restored' and not restore.safe_to_run(root, rec)
+    assert restore.safe_to_run(root, {**rec, 'step': 'checking'})
     for committed in ({'step': 'swapping'}, {'step': 'putting-back', 'renaming_back': True}):
         assert not restore.safe_to_run(root, {**rec, **committed}), committed
     assert restore.safe_to_run(root, {**rec, 'step': 'putting-back'}), 'not begun: whole, and its stamp is checked'
