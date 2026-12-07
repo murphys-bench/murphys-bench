@@ -25925,7 +25925,6 @@ def test_mb_starting_on_restored_data_not_yet_checked_writes_checking_first(serv
     _left_at(server, 'in-place')
     boot = ('import core.restore as r; r.in_the_service = lambda: True; '
             'from core.restore_swap import before_anything_opens_the_database as b; b(".")')
-    logs = server.app / 'logs'
     if disk == 'full':
         # The disk fills just as "checking" is written (CodeRabbit CLI: a real ENOSPC, not a read-only folder).
         full = ('import errno, os; import core.restore as r; w = r._write\n'
