@@ -269,13 +269,17 @@ def _service(verb):
 
 
 def _invocation():
-    """Which run of the service this is: systemd gives every start its own id, so a restart, asked for or
-    not, shows. Empty when it cannot say."""
+    """Which run of the service is up now: systemd gives every start its own id, so a restart, asked for
+    or not, shows. Read together with whether it is active, in one answer, so that an id kept through a
+    restart delay does not pass for a running MB. Empty when it is not active or systemd cannot say
+    (CodeRabbit on #128)."""
     try:
-        return subprocess.run(['systemctl', 'show', '-p', 'InvocationID', '--value', 'murphys-bench'],
-                              capture_output=True, text=True, timeout=20).stdout.strip()
+        out = subprocess.run(['systemctl', 'show', '-p', 'ActiveState', '-p', 'InvocationID', 'murphys-bench'],
+                             capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return ''
+    found = dict(line.partition('=')[::2] for line in out.stdout.splitlines())
+    return found.get('InvocationID', '').strip() if out.returncode == 0 and found.get('ActiveState') == 'active' else ''
 
 
 def _is_active():
@@ -302,10 +306,13 @@ def sign_in_page(app):
     of it would ask."""
     def ask(*args):
         try:
-            return subprocess.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '10', *args],
-                                  capture_output=True, text=True, timeout=20).stdout.strip()[-3:] or '000'
+            got = subprocess.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '10', *args],
+                                 capture_output=True, text=True, timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             return '000'
+        code = got.stdout.strip()[-3:] or '000'
+        # A page cut off on its way is not a page that loads, and not "no answer" either (CodeRabbit on #128).
+        return f'{code}, cut off' if got.returncode != 0 and code != '000' else code
     host = ''
     try:
         for line in (Path(app) / '.env').read_text().splitlines():
@@ -530,7 +537,7 @@ class _Finish:
 
     def __init__(self, app, rec, by, why=''):
         self.app, self.rec, self.by, self.why, self.jobs = Path(app), rec, by, why, None
-        self.started = False                     # by this one: MB, once asked to start, is up
+        self.started = False                     # by this one: MB, once asked to start, is up; None: not to be
 
     # Steps written down -------------------------------------------------------------------------
     def write(self, **changes):
@@ -547,7 +554,7 @@ class _Finish:
             self.let_go_of_jobs()
             rec = read(self.app)
             if (rec is not None and self.by != 'mb' and self.mb_should_run(rec) and safe_to_run(self.app, rec)
-                    and not self.started):
+                    and self.started is False):
                 _start_mb()
             raise
         finally:
@@ -578,13 +585,18 @@ class _Finish:
                 if self.data() != ('restored' if kind == 'update' else 'live'):
                     self.renames_ahead()
                     _forward(self.app, self.rec) if kind == 'update' else _back(self.app, self.rec)
+                else:
+                    self.renames_on_disk()
                 if kind == 'update':
                     self.decide('keep', '')
                 else:
                     self.telling(False, 'Your data was put back as it was.', undone=True)
             elif step == 'in-place':
-                # Written down before MB starts on it: from here, people may work in it (decision 4).
+                # Written down before MB starts on it: from here, people may work in it (decision 4). If
+                # the write fails, even after the new record shows, MB is not started on it (CodeRabbit on #128).
+                self.started = None
                 self.write(step='checking')
+                self.started = False
                 if self.by == 'mb':
                     continue                     # MB itself checks nothing: the next job does
                 self.let_go_of_jobs()
@@ -622,6 +634,13 @@ class _Finish:
             self.stop_mb()
             self.started = False
             self.alone()
+
+    def renames_on_disk(self):
+        """Renames found made, by a run that may have stopped before it synced them: on the disk before
+        the record can go (CodeRabbit on #128)."""
+        for folder in (self.app, Path(self.rec['safe']), Path(self.rec['work']) / 'new'):
+            if folder.is_dir():
+                _sync_folder(folder)
 
     def leave_to_the_next_job(self):
         """MB itself has put the data back together; the next of its jobs does the rest. It is no longer
@@ -747,6 +766,8 @@ class _Finish:
         if self.data() != 'live':
             self.renames_ahead()          # all back already: straight on, without waiting (decision 6)
             _back(self.app, self.rec)
+        else:
+            self.renames_on_disk()
         self.telling(False, f'{why} Your data was put back as it was.', undone=True)
 
     # Step 9 and 10 -------------------------------------------------------------------------------
@@ -773,7 +794,7 @@ class _Finish:
                     return None
             run = _invocation()
             code = _wait_for_sign_in(self.app)
-            if _is_active() and _invocation() == run:
+            if run and _invocation() == run:
                 return code
             log('it stopped or started again while its page was asked for; asking again')
         return None

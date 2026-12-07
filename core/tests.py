@@ -23462,16 +23462,20 @@ def test_the_update_copies_an_existing_shops_zone_into_mb(settings):
     before, after = ('core', '0122_inbound_retry_copy'), ('core', '0123_shop_time_zone')
     settings.TIME_ZONE = 'America/Denver'
     try:
-        executor = MigrationExecutor(connection)
-        executor.migrate([before])
-        old = executor.loader.project_state([before]).apps.get_model('core', 'SiteSettings')
-        old.objects.update_or_create(pk=1, defaults={'company_name': 'Acme Repair'})
+        try:
+            executor = MigrationExecutor(connection)
+            executor.migrate([before])
+            old = executor.loader.project_state([before]).apps.get_model('core', 'SiteSettings')
+            old.objects.update_or_create(pk=1, defaults={'company_name': 'Acme Repair'})
+        finally:
+            executor = MigrationExecutor(connection)
+            executor.migrate([after])
+        settings.TIME_ZONE = 'UTC'                   # later, or on another server: .env no longer counts
+        site = SiteSettings.get()
+        assert (site.company_name, site.time_zone) == ('Acme Repair', 'America/Denver')
     finally:
-        executor = MigrationExecutor(connection)
-        executor.migrate([after])
-    settings.TIME_ZONE = 'UTC'                   # later, or on another server: .env no longer counts
-    site = SiteSettings.get()
-    assert (site.company_name, site.time_zone) == ('Acme Repair', 'America/Denver')
+        executor = MigrationExecutor(connection)     # back to every migration, as the other tests expect (CodeRabbit)
+        executor.migrate(executor.loader.graph.leaf_nodes())
 
 
 @pytest.mark.django_db
@@ -24071,7 +24075,10 @@ class _PretendServer:
             'echo "$verb" >> "$MB_TEST/service"\n')
         # Running while the last thing asked of it was a start that went through (not one locked out).
         (self.stubs / 'systemctl').write_text(
-            '#!/bin/bash\nif [ "$1" = is-active ]; then [ "$(tail -n 1 "$MB_TEST/service")" = start ]; exit; fi\nexit 0\n')
+            '#!/bin/bash\nup=no; [ "$(tail -n 1 "$MB_TEST/service")" = start ] && up=yes\n'
+            'if [ "$1" = is-active ]; then [ $up = yes ]; exit; fi\n'
+            'if [ "$1" = show ]; then [ $up = yes ] && printf "ActiveState=active\\nInvocationID=run-$(grep -c . "$MB_TEST/service")\\n" '
+            '|| printf "ActiveState=inactive\\nInvocationID=\\n"; fi\nexit 0\n')
         # The sign-in page: there while the service runs, unless a test says what else to answer.
         (self.stubs / 'curl').write_text(
             '#!/bin/bash\nif [ "$(tail -n 1 "$MB_TEST/service")" = stop ]; then printf 000; exit 7; fi\n'
@@ -24201,16 +24208,19 @@ def server(server_template, tmp_path):
 def _track_running(monkeypatch, restore, running=False):
     """MB counted as running once a start went through, and as stopped once a stop did, as `systemctl
     is-active` says. Step 9 looks at that, and does not trust a start it asked for (decision 7)."""
-    state = [running]
+    state, runs = [running], [0]
     inner = restore._service
 
     def service(verb):
         ok = inner(verb)
         if ok and verb in ('start', 'stop'):
             state[0] = verb == 'start'
+            runs[0] += verb == 'start'
         return ok
     monkeypatch.setattr(restore, '_service', service)
     monkeypatch.setattr(restore, '_is_active', lambda: state[0])
+    # systemd's id for the run that is up, read with whether it is up (empty when it is not).
+    monkeypatch.setattr(restore, '_invocation', lambda: f'run-{runs[0]}' if state[0] else '')
     return state
 
 
@@ -24502,6 +24512,8 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
             wrong.append(f'a mix that MB would run on: {state}')
         if record is None and state not in ('live', 'restored'):
             wrong.append(f'a mix and no record of it: {state}')
+        if how == 'disk' and step == 'in-place' and (run.returncode == 0 or (record or {}).get('step') != 'in-place'):
+            wrong.append(f'the full disk did not stop "checking" being written: {run.returncode} {record}')  # CodeRabbit
         if how == 'disk' and record is not None and 'almost no free space' not in _panel_says(one, True).get('message', ''):
             wrong.append(f'the panel does not say the disk is full: {_panel_says(one, True)}')
         if how == 'share':
@@ -25407,6 +25419,7 @@ def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatc
         return True
     monkeypatch.setattr(restore, '_service', service)
     monkeypatch.setattr(restore, '_is_active', lambda: up == ['start'])      # one record of it, per trial
+    monkeypatch.setattr(restore, '_invocation', lambda: 'one-run' if up == ['start'] else '')
     monkeypatch.setattr(restore, '_wait_for_sign_in', lambda app: '200' if up == ['start'] and (
         works or _swap_state(root) == live) else '500')
 
@@ -25800,6 +25813,27 @@ def test_after_a_power_cut_mb_starting_does_not_lock_out_the_job_that_finishes_i
         mb.wait()
 
 
+def test_mb_is_not_started_when_writing_checking_fails_after_it_shows(server, monkeypatch):
+    """CodeRabbit on #128: the new record was in place but its folder could not be synced, so the write
+    failed. What failed is not trusted: a power cut could still take "checking" back to "in place", and a
+    check after that would start from too late. MB is not started on it; the record waits."""
+    from core import restore
+    _left_at(server, 'in-place')
+    asked = []
+    monkeypatch.setattr(restore, '_service', lambda verb: asked.append(verb) or True)
+    _track_running(monkeypatch, restore)
+    write = restore._write
+
+    def shows_then_fails(app, rec):
+        write(app, rec)
+        if rec.get('step') == 'checking':
+            raise OSError(5, 'Input/output error')
+    monkeypatch.setattr(restore, '_write', shows_then_fails)
+    with pytest.raises(OSError):
+        restore.recover_if_needed(server.app)
+    assert asked == [] and restore.read(server.app)['step'] == 'checking', asked
+
+
 def test_recovery_decides_by_the_record_it_reads_under_the_lock(server, monkeypatch):
     """CodeRabbit on #128: the record was read before the operation lock was held, and that older
     read decided what to do. Here it is out of date: the swap is finished and MB runs on it, with its
@@ -25982,23 +26016,27 @@ def test_recovery_never_waits_on_a_running_mb(server, monkeypatch, step, renames
     (server.folder / 'service').write_text('start\n')
     mb = open(app / 'logs' / 'maintenance.lock')
     fcntl.flock(mb, fcntl.LOCK_SH)                                     # MB, running, holds its share
-    asked = []
+    asked, events = [], []                                             # events: in order (CodeRabbit on #128)
 
     def service(verb):
         asked.append(verb)
+        events.append(verb)
         if verb == 'stop' and not mb.closed:
             mb.close()                                                  # stopped, it lets go
         return True
     monkeypatch.setattr(restore, '_service', service)
     _track_running(monkeypatch, restore, running=True)
     monkeypatch.setattr(restore, 'sign_in_page', lambda app: '500' if step == 'putting-back' else '200')
-    monkeypatch.setattr(restore, '_invocation', lambda: 'the-same-run')     # no systemd here (CodeRabbit CLI)
     alone, waited = restore._Finish.alone, []
 
     def tracked_alone(self, wait=None):
         waited.append(True)
+        events.append('wait')
         return alone(self, wait)
     monkeypatch.setattr(restore._Finish, 'alone', tracked_alone)
+    sync, remove = restore._sync_folder, restore._remove_record
+    monkeypatch.setattr(restore, '_sync_folder', lambda path: events.append(f'sync {path}') or sync(path))
+    monkeypatch.setattr(restore, '_remove_record', lambda a: events.append('record gone') or remove(a))
     monkeypatch.setenv('RESTORE_JOB_WAIT', '2')
     monkeypatch.setenv('RESTORE_TRIES', '1')
     try:
@@ -26008,15 +26046,19 @@ def test_recovery_never_waits_on_a_running_mb(server, monkeypatch, step, renames
     assert restore.read(app) is None and server.looks() == 'live' and 'put back' in message, message
     if renames == 'all made':
         assert 'stop' not in asked and not waited, (asked, waited)
+        # Renames made by a run that may not have synced them: on the disk before the record goes.
+        assert f'sync {app}' in events[:events.index('record gone')], events
     else:
         assert asked[0] == 'stop' and asked[-1] == 'start' and waited, (asked, waited)
+        assert events.index('stop') < events.index('wait'), events
     if step == 'putting-back':
         # Put back, and the page still does not load: said, and finished, so that the shop can restore
         # again (Mike, Dec 7).
         assert state == 'failed' and 'The sign-in page does not load (HTTP 500).' in message, message
 
 
-@pytest.mark.parametrize('then', ['starts again', 'restarted by itself', 'will not start again', 'page stops loading'])
+@pytest.mark.parametrize('then', ['starts again', 'restarted by itself', 'will not start again', 'page stops loading',
+                                  'systemd cannot say which run'])
 def test_it_worked_is_said_only_once_mb_is_really_up(server, monkeypatch, then):
     """Outside review of 504ff91, finding 3: the page answered, then the service exited before the panel
     was told, and MB said the restore worked and removed the record while it was down. Step 9 looks again:
@@ -26040,6 +26082,16 @@ def test_it_worked_is_said_only_once_mb_is_really_up(server, monkeypatch, then):
     monkeypatch.setattr(restore, 'sign_in_page', page)
     monkeypatch.setattr(restore.time, 'sleep', lambda s: None)
     monkeypatch.setenv('RESTORE_TRIES', '2')
+    told, tell = [], restore._tell
+    monkeypatch.setattr(restore, '_tell', lambda app, state, *a, **k: told.append(state) or tell(app, state, *a, **k))
+    if then == 'systemd cannot say which run':
+        # Active, but no id to tie the page's answer to the run that is up (CodeRabbit on #128): not believed.
+        running[0] = True
+        monkeypatch.setattr(restore, '_invocation', lambda: '')
+        with pytest.raises(restore.RestoreError):
+            restore.recover_if_needed(server.app)
+        assert restore.read(server.app)['step'] == 'telling' and 'succeeded' not in told, told
+        return
     if then == 'restarted by itself':
         # Running all along, but systemd started it again while its page was asked for (CodeRabbit on #128):
         # that answer came from the run before. It is asked again.
@@ -26050,7 +26102,6 @@ def test_it_worked_is_said_only_once_mb_is_really_up(server, monkeypatch, then):
         state, message = restore.recover_if_needed(server.app)
         assert state == 'succeeded' and len(pages) == 4, pages      # the check, then asked twice at step 9
         return
-    monkeypatch.setattr(restore, '_invocation', lambda: '')
     if then == 'starts again':
         state, message = restore.recover_if_needed(server.app)
         assert state == 'succeeded' and asked.count('start') == 2 and len(pages) == 2, (asked, pages)
@@ -26061,6 +26112,7 @@ def test_it_worked_is_said_only_once_mb_is_really_up(server, monkeypatch, then):
     rec, status = restore.read(server.app), _status(server)
     assert rec['step'] == 'telling' and status['state'] == 'failed' and 'not finished' in status['message'], status
     assert ('could not be started' if then == 'will not start again' else 'does not load (HTTP 500)') in status['message']
+    assert 'succeeded' not in told, told                     # never said to have worked, not even for a moment
     # Once MB runs and its page loads, the next job finishes it, and the decision has not changed.
     restore._write(server.app, {**rec, 'owner': [_a_dead_pid(), restore._boot()]})
     monkeypatch.setattr(restore, '_service', lambda verb: True)
@@ -26121,6 +26173,9 @@ def test_an_update_snapshot_missing_a_lost_file_is_marked_and_the_undo_finds_it(
     with patch.object(restore_ops, 'backups_dir', lambda: app / 'backups'):
         listed, = [a for a in restore_ops._list_local() if a['name'] == undo.name]
     assert listed['incomplete'] is True
+    # update.sh's undo hands restore.sh that same name: nothing sets it again after the snapshot (CodeRabbit on #128).
+    assert re.search(r'^rollback\(\) \{(?:\n.*)*?\n.*restore\.sh" "\$BACKUP_TARBALL"', src, re.M)
+    assert not [ln for ln in lines[last + 1:] if re.match(r'\s*BACKUP_TARBALL=', ln)]
     # Gone from the live data after the snapshot (CodeRabbit CLI): only the snapshot can bring it back.
     con = sqlite3.connect(app / 'db.sqlite3')
     con.execute("DELETE FROM attachments WHERE file = 'kept/lost.jpg'")
@@ -26381,9 +26436,11 @@ def test_restored_data_that_cannot_be_read_is_kept_not_put_back(server, monkeypa
 
 
 @pytest.mark.parametrize('web, app, says', [('503', '200', '503'), ('301', '200', '200'), ('000', '200', '200'),
-                                            ('200', '500', '200')])
+                                            ('200', '500', '200'), ('200!', '200', '200, cut off'),
+                                            ('000', '200!', '200, cut off')])
 def test_the_sign_in_check_asks_the_app_directly_only_past_a_redirect(tmp_path, monkeypatch, web, app, says):
-    """CodeRabbit on #128: a web server answering 503 was passed over for the app's own 200."""
+    """CodeRabbit on #128: a web server answering 503 was passed over for the app's own 200. And a 200
+    whose page was cut off on its way (curl fails, `!` here) is not a page that loads, nor "no answer"."""
     import subprocess
     from core import restore
     (tmp_path / '.env').write_text('ALLOWED_HOSTS=shop.example\n')
@@ -26394,7 +26451,8 @@ def test_the_sign_in_check_asks_the_app_directly_only_past_a_redirect(tmp_path, 
             return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
         where = 'web' if 'http://127.0.0.1/account/login/' in args else 'app'
         asked.append(where)
-        return subprocess.CompletedProcess(args, 0, stdout=web if where == 'web' else app, stderr='')
+        said = web if where == 'web' else app
+        return subprocess.CompletedProcess(args, 18 if said.endswith('!') else 0, stdout=said.rstrip('!'), stderr='')
     monkeypatch.setattr(restore.subprocess, 'run', run)
     assert restore.sign_in_page(tmp_path) == says
     assert asked == (['web', 'app'] if web in ('301', '000') else ['web'])
