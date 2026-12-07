@@ -323,7 +323,9 @@ log "archive ok: $ARCHIVE_SIZE ($ARCHIVE)"
 if [ "$STAGING_ONLY" = "1" ]; then
     log "staging-only: kept local rollback tarball at $ARCHIVE"
     if [ -n "$NAME_FILE" ]; then
-        printf '%s\n' "$ARCHIVE" > "$NAME_FILE" || fail "could not write the archive's name to $NAME_FILE"
+        # Not fail(): the snapshot itself worked, so the Backups panel and the health ping are left alone,
+        # and the archive stays. The update stops, nothing changed (CodeRabbit on #128).
+        printf '%s\n' "$ARCHIVE" > "$NAME_FILE" || { log "could not write the archive's name to $NAME_FILE"; exit 1; }
     fi
     exit 0
 fi

@@ -267,6 +267,16 @@ def _service(verb):
         return False
 
 
+def _invocation():
+    """Which run of the service this is: systemd gives every start its own id, so a restart, asked for or
+    not, shows. Empty when it cannot say."""
+    try:
+        return subprocess.run(['systemctl', 'show', '-p', 'InvocationID', '--value', 'murphys-bench'],
+                              capture_output=True, text=True, timeout=20).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
 def _is_active():
     try:
         return subprocess.run(['systemctl', 'is-active', '--quiet', 'murphys-bench'], timeout=20).returncode == 0
@@ -760,24 +770,30 @@ class _Finish:
                 log('starting murphys-bench...')
                 if not _start_mb():
                     return None
+            run = _invocation()
             code = _wait_for_sign_in(self.app)
-            if _is_active():
+            if _is_active() and _invocation() == run:
                 return code
-            log('it stopped after its page was asked for; starting it again')
+            log('it stopped or started again while its page was asked for; asking again')
         return None
 
     def not_finished(self, message, because):
         """Said, and the record kept: the next start, or job, finishes it."""
         message += f' {because} Until then, this restore is not finished.'
         if self.rec['kind'] == 'restore' or self.by != 'restore':
-            _tell(self.app, 'failed', message, self.rec['safe'] if self.rec['kept'] else '',
-                  ' '.join(self.rec.get('notes') or []))
+            try:
+                _tell(self.app, 'failed', message, self.rec['safe'] if self.rec['kept'] else '',
+                      ' '.join(self.rec.get('notes') or []))
+            except OSError as exc:                     # a full disk: the reason below still goes up
+                log(f'the Restore panel could not be told ({exc.strerror or exc})')
         raise RestoreError(because)
 
     def tell(self):
         rec, app = self.rec, self.app
         self.let_go_of_jobs()
-        message, state, page = rec['message'], rec['state'], rec.get('page') or 'say'
+        # A record written before the page rule (an older version, cut off) says only how it ended.
+        message, state = rec['message'], rec['state']
+        page = rec.get('page') or ('must' if state == 'succeeded' else 'say')
         if rec.get('start'):
             code = self.mb_is_up()
             if code is None:

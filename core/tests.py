@@ -25404,7 +25404,7 @@ def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatc
             started.append(_swap_state(root))
         return True
     monkeypatch.setattr(restore, '_service', service)
-    _track_running(monkeypatch, restore)
+    monkeypatch.setattr(restore, '_is_active', lambda: up == ['start'])      # one record of it, per trial
     monkeypatch.setattr(restore, '_wait_for_sign_in', lambda app: '200' if up == ['start'] and (
         works or _swap_state(root) == live) else '500')
 
@@ -25430,12 +25430,14 @@ def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatc
     while True:
         first += 1
         _swap_folder(root)
+        up.clear()
         if until(first, go):
             break
         second = 0
         while True:
             second += 1
             _swap_folder(root)
+            up.clear()
             assert not until(first, go)
             record = restore.read(root)
             if record is None:                       # before it was written, and so before anything
@@ -25444,6 +25446,9 @@ def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatc
             started.clear()
             finished = until(second, lambda: restore_swap.before_anything_opens_the_database(root))
             restore_swap._let_go(root)
+            # Cut off once "checking" was written and before a decision: kept, whatever the page would have
+            # said, because someone may already have worked in it (decision 4).
+            checking = not finished and (restore.read(root) or {}).get('step') == 'checking'
             assert all(seen in (live, new) for seen in started), 'MB was started on a mix'
             if not finished:
                 # Until it is put right, the record that says so is still there.
@@ -25457,7 +25462,7 @@ def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatc
                 assert state == (new if kind == 'update' else live), (first, second, record['step'])
             else:
                 # All in place, and not yet known to work: it stays if the sign-in page loads.
-                assert state == (new if kind == 'update' or works else live), (first, second, record['step'])
+                assert state == (new if kind == 'update' or works or checking else live), (first, second, record['step'])
             assert started and started[-1] == state and up == ['start'], 'MB was started on something else'
             assert all(seen in (live, new) for seen in started), 'MB was started on a mix'   # CodeRabbit on #128
             assert restore.read(root) is None and not (root / 'work').exists()
@@ -25995,7 +26000,7 @@ def test_recovery_never_waits_on_a_running_mb(server, monkeypatch, step, renames
         assert state == 'failed' and 'The sign-in page does not load (HTTP 500).' in message, message
 
 
-@pytest.mark.parametrize('then', ['starts again', 'will not start again', 'page stops loading'])
+@pytest.mark.parametrize('then', ['starts again', 'restarted by itself', 'will not start again', 'page stops loading'])
 def test_it_worked_is_said_only_once_mb_is_really_up(server, monkeypatch, then):
     """Outside review of 504ff91, finding 3: the page answered, then the service exited before the panel
     was told, and MB said the restore worked and removed the record while it was down. Step 9 looks again:
@@ -26019,6 +26024,17 @@ def test_it_worked_is_said_only_once_mb_is_really_up(server, monkeypatch, then):
     monkeypatch.setattr(restore, 'sign_in_page', page)
     monkeypatch.setattr(restore.time, 'sleep', lambda s: None)
     monkeypatch.setenv('RESTORE_TRIES', '2')
+    if then == 'restarted by itself':
+        # Running all along, but systemd started it again while its page was asked for (CodeRabbit on #128):
+        # that answer came from the run before. It is asked again.
+        running[0] = True
+        pages.append('not the first')                                  # it stays up
+        runs = iter(['one', 'two', 'two', 'two'])
+        monkeypatch.setattr(restore, '_invocation', lambda: next(runs))
+        state, message = restore.recover_if_needed(server.app)
+        assert state == 'succeeded' and len(pages) == 4, pages      # the check, then asked twice at step 9
+        return
+    monkeypatch.setattr(restore, '_invocation', lambda: '')
     if then == 'starts again':
         state, message = restore.recover_if_needed(server.app)
         assert state == 'succeeded' and asked.count('start') == 2 and len(pages) == 2, (asked, pages)
@@ -26036,6 +26052,24 @@ def test_it_worked_is_said_only_once_mb_is_really_up(server, monkeypatch, then):
     monkeypatch.setattr(restore, 'sign_in_page', lambda app: '200')
     state, message = restore.recover_if_needed(server.app)
     assert state == 'succeeded' and restore.read(server.app) is None and server.looks() == 'restored', message
+
+
+def test_a_record_from_before_the_page_rule_still_needs_the_page_to_say_it_worked(server, monkeypatch):
+    """CodeRabbit on #128: a record written by the version before this one, cut off at `telling`, has no
+    page rule in it. One that says it worked still needs its page to load."""
+    from core import restore
+    _left_at(server, 'in-place')
+    rec = {**restore.read(server.app), 'step': 'telling', 'kept': True, 'state': 'succeeded', 'start': True,
+           'undone': False, 'message': 'restored from x'}
+    restore._write(server.app, rec)
+    monkeypatch.setattr(restore, '_service', lambda verb: True)
+    _track_running(monkeypatch, restore)
+    monkeypatch.setattr(restore, 'sign_in_page', lambda app: '500')
+    monkeypatch.setattr(restore.time, 'sleep', lambda s: None)
+    monkeypatch.setenv('RESTORE_TRIES', '1')
+    with pytest.raises(restore.RestoreError):
+        restore.recover_if_needed(server.app)
+    assert restore.read(server.app)['step'] == 'telling' and 'not finished' in _status(server)['message']
 
 
 def test_an_update_snapshot_missing_a_lost_file_is_marked_and_the_undo_finds_it(server):
