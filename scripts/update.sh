@@ -179,9 +179,16 @@ done
 #    keeps it, needing no configured destination. If this fails, nothing changed.
 log "snapshotting before update (rollback point)..."
 BACKUP_TARBALL="$APP/backups/preupdate-$(date +%Y%m%d-%H%M%S%z).tar.gz"
-"$APP/scripts/mb_backup.sh" --staging-only "$BACKUP_TARBALL" \
+# The backup says the name it really used: one that lacks files the server had already lost ends
+# -incomplete.tar.gz, like every other backup (decision 8), and the undo below must find it.
+SNAPSHOT_NAME="$APP/logs/preupdate-name"
+rm -f "$SNAPSHOT_NAME"
+"$APP/scripts/mb_backup.sh" --staging-only "$BACKUP_TARBALL" "$SNAPSHOT_NAME" \
     || fail "pre-update snapshot failed — aborting, nothing was changed"
-[ -f "$BACKUP_TARBALL" ] || fail "could not create the pre-update rollback tarball — aborting before any change"
+BACKUP_TARBALL="$(cat "$SNAPSHOT_NAME" 2>/dev/null || true)"
+rm -f "$SNAPSHOT_NAME"
+[ -n "$BACKUP_TARBALL" ] && [ -f "$BACKUP_TARBALL" ] || fail "could not create the pre-update rollback tarball — aborting before any change"
+case "$BACKUP_TARBALL" in *-incomplete.tar.gz) log "the server had already lost files this snapshot cannot hold; it is marked incomplete, and the update goes ahead" ;; esac
 log "rollback point: $BACKUP_TARBALL"
 # Keep only the last 3 pre-update rollback tarballs (this is not the off-box backup).
 ls -1t "$APP/backups"/preupdate-*.tar.gz 2>/dev/null | tail -n +4 | xargs -r rm -f

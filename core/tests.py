@@ -24069,7 +24069,9 @@ class _PretendServer:
             '#!/bin/bash\nverb="${@: -2:1}"\nlock="$MB_TEST/app/logs/maintenance.lock"\n'
             'if [ "$verb" = start ] && [ -e "$lock" ] && ! { flock -n -s 9; } 9<"$lock"; then verb=start-locked-out; fi\n'
             'echo "$verb" >> "$MB_TEST/service"\n')
-        (self.stubs / 'systemctl').write_text('#!/bin/bash\nexit 0\n')
+        # Running while the last thing asked of it was a start that went through (not one locked out).
+        (self.stubs / 'systemctl').write_text(
+            '#!/bin/bash\nif [ "$1" = is-active ]; then [ "$(tail -n 1 "$MB_TEST/service")" = start ]; exit; fi\nexit 0\n')
         # The sign-in page: there while the service runs, unless a test says what else to answer.
         (self.stubs / 'curl').write_text(
             '#!/bin/bash\nif [ "$(tail -n 1 "$MB_TEST/service")" = stop ]; then printf 000; exit 7; fi\n'
@@ -24194,6 +24196,22 @@ def server_template(tmp_path_factory):
 @pytest.fixture
 def server(server_template, tmp_path):
     return server_template.copy(tmp_path / 'server')
+
+
+def _track_running(monkeypatch, restore, running=False):
+    """MB counted as running once a start went through, and as stopped once a stop did, as `systemctl
+    is-active` says. Step 9 looks at that, and does not trust a start it asked for (decision 7)."""
+    state = [running]
+    inner = restore._service
+
+    def service(verb):
+        ok = inner(verb)
+        if ok and verb in ('start', 'stop'):
+            state[0] = verb == 'start'
+        return ok
+    monkeypatch.setattr(restore, '_service', service)
+    monkeypatch.setattr(restore, '_is_active', lambda: state[0])
+    return state
 
 
 def _left_at(server, step='in-place', kind='restore', loaded_before=True):
@@ -24430,12 +24448,24 @@ def _panel_says(server, full):
         return restore_ops.read_status()
 
 
+def _step_number(step):
+    """`in-place` is the moment between steps 5 and 6: swapped, and not yet written down as being checked."""
+    return 5.5 if step == 'in-place' else int(step)
+
+
 def _expected(case, step, how):
     """What is in place once it is all finished: 'live', or 'restored'."""
-    step = int(step)
+    where, step = step, _step_number(step)
     if case == 'puts back':
         # A job that comes in once the data is swapped, and holds on, keeps it from being put back.
-        return 'restored' if how == 'share' and 5 <= step <= 8 else 'live'
+        if how == 'share' and 5 <= step <= 8:
+            return 'restored'
+        # Cut off once "checking" is written and before a decision, it is kept: someone may have worked
+        # in it (decision 4). So too after the power goes at in-place: MB, booting, writes "checking"
+        # before it starts (decision 5). Killed there, or out of disk, the next job checks it as step 6.
+        if where == '6' or (where == 'in-place' and how == 'power'):
+            return 'restored'
+        return 'live'
     if case == 'update':
         # Not cut off, only held up, at 1 or 2: it goes on, writes it down, and is finished later.
         return 'live' if step <= 2 and how != 'share' else 'restored'
@@ -24502,16 +24532,16 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
         if one.service()[-1] != 'start':
             wrong.append(f'MB is not running: {one.service()}')
         # Cut off while unpacking, the folder it unpacked into is deleted by the next restore.
-        if [x for x in one.leftovers() if not (x.startswith('.restore-') and int(step) <= 2)]:
+        if [x for x in one.leftovers() if not (x.startswith('.restore-') and _step_number(step) <= 2)]:
             wrong.append(f'left behind {one.leftovers()}')
-        if (status or int(step) >= 3) and not (case == 'update' and not status):
+        if (status or _step_number(step) >= 3) and not (case == 'update' and not status):
             # Every restore that wrote anything down says how it ended. (An update undoing itself says
             # so in the Update panel, unless it was cut off and finished by somebody else.)
             message = status.get('message', '')
             if state == 'live':
                 if status.get('kept') or one.safe() or status.get('state') != 'failed':
                     wrong.append(f'live, but the panel or a folder says it was kept: {status} {one.safe()}')
-                if int(step) >= 2 and not any(s in message for s in ('Nothing was changed', 'put back')):
+                if _step_number(step) >= 2 and not any(s in message for s in ('Nothing was changed', 'put back')):
                     wrong.append(f'live, and the panel says: {message}')
             else:
                 safe = one.safe()
@@ -24522,6 +24552,8 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
                     wrong.append(f'the panel says {status.get("state")}: {message}')
                 if case == 'was down' and 'does not load' not in message:
                     wrong.append(f'the panel does not say the page does not load: {message}')
+                if case == 'puts back' and how != 'share' and 'being checked' not in message:
+                    wrong.append(f'kept, and the panel does not say the check was cut off: {message}')
         import shutil
         shutil.rmtree(one.folder)
         return step, wrong, said
@@ -25372,6 +25404,7 @@ def test_a_power_cut_at_any_moment_of_the_swap_is_put_right(tmp_path, monkeypatc
             started.append(_swap_state(root))
         return True
     monkeypatch.setattr(restore, '_service', service)
+    _track_running(monkeypatch, restore)
     monkeypatch.setattr(restore, '_wait_for_sign_in', lambda app: '200' if up == ['start'] and (
         works or _swap_state(root) == live) else '500')
 
@@ -25459,6 +25492,7 @@ def test_going_back_survives_a_power_cut_too(tmp_path, monkeypatch, small_swaps)
     root = tmp_path / 'app'
     live = 'live live live live live live live live'
     monkeypatch.setattr(restore, '_service', lambda verb: True)
+    _track_running(monkeypatch, restore)
     monkeypatch.setattr(restore, '_wait_for_sign_in', lambda app: '200')
     monkeypatch.setattr(restore.os, 'sync', lambda: None)
     real = {name: getattr(restore.os, name) for name in ('rename', 'replace', 'unlink', 'rmdir')}
@@ -25681,6 +25715,7 @@ def test_a_cut_off_restore_is_finished_honestly(server, monkeypatch, case):
             con.close()
         return not ((case == 'stop fails' and verb == 'stop') or (case == 'never started' and verb == 'start'))
     monkeypatch.setattr(restore, '_service', service)
+    _track_running(monkeypatch, restore)
     monkeypatch.setattr(restore, 'sign_in_page', lambda app: '200' if case == 'page loads late' and len(services) else '500')
     monkeypatch.setattr(restore.time, 'sleep', lambda s: None)
     monkeypatch.setenv('RESTORE_JOB_WAIT', '0.2')
@@ -25702,6 +25737,7 @@ def test_a_cut_off_restore_is_finished_honestly(server, monkeypatch, case):
             restore._write(server.app, {**rec, 'owner': [_a_dead_pid(), restore._boot()]})     # that job has ended
             case_starts = services.count('start')
             monkeypatch.setattr(restore, '_service', lambda verb: services.append(verb) or True)
+            _track_running(monkeypatch, restore)
             state, message = restore.recover_if_needed(server.app)
             assert services.count('start') == case_starts + 1
         else:
@@ -25774,6 +25810,7 @@ def test_recovery_decides_by_the_record_it_reads_under_the_lock(server, monkeypa
         return rec if held or rec is None else {**rec, 'step': 'swapping'}
     monkeypatch.setattr(restore, 'read', older_unless_locked)
     monkeypatch.setattr(restore, '_service', lambda verb: True)
+    _track_running(monkeypatch, restore)
     monkeypatch.setattr(restore, 'sign_in_page', lambda app: '200')
     mb = open(server.app / 'logs' / 'maintenance.lock')
     fcntl.flock(mb, fcntl.LOCK_SH)                         # MB, running on the restored data
@@ -25830,6 +25867,220 @@ def test_a_job_holding_on_after_a_failed_check_leaves_mb_running(server):
 
 
 
+# ── The review of 504ff91 (plan section 6, decisions 4 to 8) ────────────────
+
+def test_a_restore_cut_off_during_its_check_keeps_work_saved_after_it(server):
+    """Outside review of 504ff91, finding 1: the check failed, a full disk kept the decision to put back
+    from being written, an attachment was saved, and the next recovery checked again, took its starting
+    point from then, and deleted the attachment with its record. "Checking" is written before MB starts;
+    found with no decision, the restored data is kept (decision 4)."""
+    import sqlite3
+    from core import restore
+    (server.folder / 'answer').write_text('if [ -e "$MB_TEST/app/protected/since.jpg" ]; then printf 200; else printf 500; fi\n')
+    run, out = server.restore(MB_RESTORE_TEST_CUT='6:disk')
+    rec = restore.read(server.app)
+    assert run.returncode != 0 and rec['step'] == 'checking', (rec, out)
+    assert server.looks() == 'restored' and server.service()[-1] == 'start', out
+    # Somebody saves an attachment in the restored data, with MB running on it.
+    (server.app / 'protected' / 'kept' / 'saved-after.jpg').write_text('saved after the check')
+    con = sqlite3.connect(server.app / 'db.sqlite3')
+    con.execute("INSERT INTO attachments (content_type_id, object_id, file, original_filename, mime_type, size_bytes,"
+                " created_at) VALUES (1, 1, 'kept/saved-after.jpg', 'x.jpg', '', 0, '2026-12-07 00:00:00')")
+    con.commit()
+    con.close()
+    server.recover()
+    assert restore.read(server.app) is None and server.service()[-1] == 'start'
+    assert (server.app / 'protected' / 'kept' / 'saved-after.jpg').read_text() == 'saved after the check'
+    assert _rows(server.app / 'db.sqlite3', "SELECT count(*) FROM attachments WHERE file = 'kept/saved-after.jpg'")[0][0] == 1
+    safe, = server.safe()
+    status = _status(server)
+    assert server.looks(safe) == 'live' and status['state'] == 'failed' and status['kept'] == str(safe), status
+    assert 'being checked' in status['message'] and 'does not load (HTTP 500)' in status['message'], status
+
+
+@pytest.mark.parametrize('disk', ['room', 'full'])
+def test_mb_starting_on_restored_data_not_yet_checked_writes_checking_first(server, disk):
+    """Same fault, found while placing finding 1: after a power cut between the swap and the check, MB
+    starting at boot ran on the restored data, people could work in it, and the next job then checked it
+    and could take it all back. MB writes "checking" before it starts (decision 5). If it cannot, it does
+    not start: a later check could lose work."""
+    import sqlite3
+    from core import restore
+    (server.folder / 'answer').write_text('printf 500\n')                # the page fails with the restored data
+    _left_at(server, 'in-place')
+    boot = ('import core.restore as r; r.in_the_service = lambda: True; '
+            'from core.restore_swap import before_anything_opens_the_database as b; b(".")')
+    logs = server.app / 'logs'
+    if disk == 'full':
+        logs.chmod(0o555)                                               # the record cannot be written
+        try:
+            booted = server.python('-c', boot)
+        finally:
+            logs.chmod(0o755)
+        assert booted.returncode != 0 and 'is not starting' in booted.stderr, booted.stdout + booted.stderr
+        assert restore.read(server.app)['step'] == 'in-place'
+        return
+    booted = server.python('-c', boot)
+    assert booted.returncode == 0, booted.stdout + booted.stderr
+    assert restore.read(server.app)['step'] == 'checking' and _status(server) == {}, 'it checks and tells nothing'
+    with open(server.folder / 'service', 'a') as f:
+        f.write('start\n')                                              # MB, up at boot on the restored data
+    con = sqlite3.connect(server.app / 'db.sqlite3')
+    con.execute('CREATE TABLE typed (x)')                               # somebody at work in it
+    con.commit()
+    con.close()
+    server.recover()
+    status = _status(server)
+    assert restore.read(server.app) is None and server.service()[-1] == 'start'
+    assert 'typed' in {r[0] for r in _rows(server.app / 'db.sqlite3', 'SELECT name FROM sqlite_master')}
+    assert status['state'] == 'failed' and 'being checked' in status['message'] and 'HTTP 500' in status['message']
+
+
+@pytest.mark.parametrize('renames', ['all made', 'still to make'])
+@pytest.mark.parametrize('step', ['putting-back', 'swapping'])
+def test_recovery_never_waits_on_a_running_mb(server, monkeypatch, step, renames):
+    """Outside review of 504ff91, finding 2: a full disk right after the last put-back rename, and MB
+    started again on the shop's own data. With room again, recovery waited for MB to let go of its share,
+    which a running MB never does, and the restore stayed unfinished. All back: straight on to telling
+    the panel. Renames still to make: MB is stopped first, then waited for (decision 6). The same at
+    step 5."""
+    import fcntl
+    import time
+    from core import restore
+    app = server.app
+    if step == 'putting-back':
+        _left_at(server, 'in-place')
+        rec = {**restore.read(app), 'step': 'putting-back', 'decision': 'put-back', 'checked': '500',
+               'why': 'The sign-in page did not load with the restored data (HTTP 500).',
+               'contents': restore._contents(app), 'renaming_back': True}
+        restore._write(app, rec)
+        if renames == 'all made':
+            restore._back(app, rec)
+    else:
+        _left_at(server, 'about-to-stop')
+        rec = restore.read(app)
+        rec = {**rec, 'step': 'swapping', 'names': restore._plan_names(app, rec)}
+        restore._write(app, rec)
+        if renames == 'still to make':
+            first = next(e['name'] for e in rec['names'] if e['old'])
+            restore._rename(app / first, server.app / 'backups' / 'pre-restore-x' / first)
+    (server.folder / 'service').write_text('start\n')
+    mb = open(app / 'logs' / 'maintenance.lock')
+    fcntl.flock(mb, fcntl.LOCK_SH)                                     # MB, running, holds its share
+    asked = []
+
+    def service(verb):
+        asked.append(verb)
+        if verb == 'stop' and not mb.closed:
+            mb.close()                                                  # stopped, it lets go
+        return True
+    monkeypatch.setattr(restore, '_service', service)
+    _track_running(monkeypatch, restore, running=True)
+    monkeypatch.setattr(restore, 'sign_in_page', lambda app: '500' if step == 'putting-back' else '200')
+    monkeypatch.setenv('RESTORE_JOB_WAIT', '2')
+    monkeypatch.setenv('RESTORE_TRIES', '1')
+    began = time.monotonic()
+    try:
+        state, message = restore.recover_if_needed(app, patience=5)
+    finally:
+        mb.close()
+    assert restore.read(app) is None and server.looks() == 'live' and 'put back' in message, message
+    if renames == 'all made':
+        assert 'stop' not in asked and time.monotonic() - began < 1.5, (asked, time.monotonic() - began)
+    else:
+        assert asked[0] == 'stop' and asked[-1] == 'start', asked
+    if step == 'putting-back':
+        # Put back, and the page still does not load: said, and finished, so that the shop can restore
+        # again (Mike, Dec 7).
+        assert state == 'failed' and 'The sign-in page does not load (HTTP 500).' in message, message
+
+
+@pytest.mark.parametrize('then', ['starts again', 'will not start again', 'page stops loading'])
+def test_it_worked_is_said_only_once_mb_is_really_up(server, monkeypatch, then):
+    """Outside review of 504ff91, finding 3: the page answered, then the service exited before the panel
+    was told, and MB said the restore worked and removed the record while it was down. Step 9 looks again:
+    running (started again if not, and its page asked again), and, for a restore said to have worked, the
+    page loads. Until then the record stays (decision 7; Mike, Dec 7)."""
+    from core import restore
+    _left_at(server, 'in-place')
+    asked, pages = [], []
+
+    def service(verb):
+        asked.append(verb)
+        return not (then == 'will not start again' and verb == 'start' and asked.count('start') >= 2)
+    monkeypatch.setattr(restore, '_service', service)
+    running = _track_running(monkeypatch, restore)
+
+    def page(app):
+        pages.append(1)
+        if len(pages) == 1 and then != 'page stops loading':
+            running[0] = False                                         # it answered, and then it exited
+        return '500' if then == 'page stops loading' and len(pages) > 1 else '200'
+    monkeypatch.setattr(restore, 'sign_in_page', page)
+    monkeypatch.setattr(restore.time, 'sleep', lambda s: None)
+    monkeypatch.setenv('RESTORE_TRIES', '2')
+    if then == 'starts again':
+        state, message = restore.recover_if_needed(server.app)
+        assert state == 'succeeded' and asked.count('start') == 2 and len(pages) == 2, (asked, pages)
+        assert restore.read(server.app) is None and server.looks() == 'restored'
+        return
+    with pytest.raises(restore.RestoreError):
+        restore.recover_if_needed(server.app)
+    rec, status = restore.read(server.app), _status(server)
+    assert rec['step'] == 'telling' and status['state'] == 'failed' and 'not finished' in status['message'], status
+    assert ('could not be started' if then == 'will not start again' else 'does not load (HTTP 500)') in status['message']
+    # Once MB runs and its page loads, the next job finishes it, and the decision has not changed.
+    restore._write(server.app, {**rec, 'owner': [_a_dead_pid(), restore._boot()]})
+    monkeypatch.setattr(restore, '_service', lambda verb: True)
+    running = _track_running(monkeypatch, restore)
+    monkeypatch.setattr(restore, 'sign_in_page', lambda app: '200')
+    state, message = restore.recover_if_needed(server.app)
+    assert state == 'succeeded' and restore.read(server.app) is None and server.looks() == 'restored', message
+
+
+def test_an_update_snapshot_missing_a_lost_file_is_marked_and_the_undo_finds_it(server):
+    """Outside review of 504ff91, finding 4: the snapshot an update takes kept its plain name although
+    the server had already lost a file, and the Restore panel offered it with no warning. It is marked
+    like every other backup, and the backup tells the update the name it really used (decision 8)."""
+    import sqlite3
+    import subprocess
+    from pathlib import Path
+    from core import restore_ops
+    app = server.app
+    con = sqlite3.connect(app / 'db.sqlite3')
+    con.execute("INSERT INTO attachments (content_type_id, object_id, file, original_filename, mime_type, size_bytes,"
+                " created_at) VALUES (1, 1, 'kept/lost.jpg', 'x.jpg', '', 0, '2026-12-01 00:00:00')")
+    con.commit()
+    con.close()
+    # update.sh's own lines for its snapshot, run under its own flags: what the undo below is handed.
+    src = (_repo_root() / 'scripts' / 'update.sh').read_text()
+    lines = src.split('\n')
+    first = next(i for i, ln in enumerate(lines) if ln.startswith('BACKUP_TARBALL="$APP/backups/preupdate-'))
+    last = next(i for i, ln in enumerate(lines) if ln.startswith('case "$BACKUP_TARBALL" in'))
+    snippet = '\n'.join(lines[first:last + 1])
+    script = (f'set -euo pipefail\nAPP={str(app)!r}\nlog() {{ echo "update: $*"; }}\nfail() {{ echo "FAIL: $*"; exit 3; }}\n'
+              f'{snippet}\necho "UNDO=$BACKUP_TARBALL"\n')
+    run = subprocess.run(['bash', '-c', script], cwd=app, env=server.env(), capture_output=True, text=True, timeout=180)
+    assert run.returncode == 0 and 'UNDO=' in run.stdout, run.stdout + run.stderr
+    undo = Path(run.stdout.split('UNDO=')[1].split('\n')[0])
+    assert undo.name.startswith('preupdate-') and undo.name.endswith('-incomplete.tar.gz') and undo.is_file(), undo
+    assert not (app / 'logs' / 'preupdate-name').exists()
+    assert 'marked incomplete, and the update goes ahead' in run.stdout
+    # Offered in the Restore panel, and said to be incomplete.
+    from unittest.mock import patch
+    with patch.object(restore_ops, 'backups_dir', lambda: app / 'backups'):
+        listed, = [a for a in restore_ops._list_local() if a['name'] == undo.name]
+    assert listed['incomplete'] is True
+    # And an update undoing itself restores from it, as update.sh hands it over.
+    (app / 'logs' / 'operation.lock').write_text('')
+    undone = subprocess.run(['bash', '-c', 'set -e; exec 7<logs/operation.lock; flock -n 7; '
+                             'MB_OPERATION_FD=7 MB_OPERATION_BY=update bash "$@"', 'x', str(app / 'scripts' / 'restore.sh'),
+                             str(undo), '--keep-env', '--accept-unreadable'],
+                            cwd=app, env=server.env(), capture_output=True, text=True, timeout=180)
+    assert undone.returncode == 0, undone.stdout + undone.stderr
+    assert 'kept/lost.jpg' in {r[0] for r in _rows(app / 'db.sqlite3', 'SELECT file FROM attachments')}
+
+
 # ── MB keeps its files on its own disk (Mike, Dec 5) ────────────────────────
 
 def test_the_s3_file_storage_setting_is_gone(client, admin_user, settings):
@@ -25874,6 +26125,7 @@ def test_a_restore_cut_off_before_mb_stopped_is_finished_without_waiting_for_mb(
             f.write(f'{verb}\n')
         return True
     monkeypatch.setattr(restore, '_service', service)
+    _track_running(monkeypatch, restore)
     began = time.monotonic()
     try:
         state, message = restore.recover_if_needed(server.app, patience=5)
@@ -26013,6 +26265,7 @@ def test_a_damaged_prepared_database_is_never_put_in_place(server, monkeypatch):
     (work / 'new' / 'db.sqlite3').write_bytes(b'\0' * 4096)
     asked = []
     monkeypatch.setattr(restore, '_service', lambda verb: asked.append(verb) or True)
+    _track_running(monkeypatch, restore)
     with pytest.raises(restore.RestoreError, match='damaged'):
         restore.finish(server.app, restore.read(server.app), 'job')
     assert 'start' not in asked, asked                    # CodeRabbit on #128
@@ -26060,6 +26313,7 @@ def test_restored_data_that_cannot_be_read_is_kept_not_put_back(server, monkeypa
     from core import restore
     _left_at(server, 'in-place')
     monkeypatch.setattr(restore, '_service', lambda verb: True)
+    _track_running(monkeypatch, restore)
     monkeypatch.setattr(restore, 'sign_in_page', lambda app: '500')
     monkeypatch.setattr(restore.time, 'sleep', lambda s: None)
     monkeypatch.setattr(restore, '_contents', lambda app: None)

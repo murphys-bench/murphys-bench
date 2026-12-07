@@ -11,17 +11,21 @@ takes it. The plan behind it is mb-docs/plans/backup-and-restore.md; the numbers
      3  about to stop MB                          the record: was MB running, which backup, where things go
      4  stop MB, wait until nothing of MB runs    "stopping"
      5  swap, one rename at a time                "swapping", and each rename before it is made
-     6  start MB                                  "in place, not checked"
-     7  ask for the sign-in page, decide          the decision and why: keep, or put back
+        (swapped)                                 "in place, not checked"
+     6  start MB, ask for the sign-in page        "checking", written BEFORE MB starts
+     7  decide                                    the decision and why: keep, or put back
      8  (put back only) stop MB, undo, start MB   "putting back", and each rename
-     9  tell the Restore panel                    the outcome
-    10  remove the record                         only now: MB running, the panel told
+     9  make sure MB runs, ask for its page,      the outcome
+        then tell the Restore panel
+    10  remove the record                         only now: MB running, the page asked, the panel told
 
 The record, logs/restore-swap.json, is the only memory: nothing that matters lives in a variable.
 Whoever finds it carries on from the step it names, with `finish`, which is the table in section 4
 of the plan: this program itself after anything goes wrong, or the next part of MB to start
-(core/restore_swap.py hands it over). A record is removed only once MB runs and the panel has been
-told, and never because a write failed.
+(core/restore_swap.py hands it over). A record is removed only once MB runs, its page has been asked
+for (and loads, if the panel is to say the restore worked), and the panel has been told; never
+because a write failed. Found at "checking" with nothing decided, a restore is kept: people may
+already have worked in it (Mike, Dec 5).
 
 Standard library only, and no Django: it runs before settings are loaded, and it replaces the
 database Django would open.
@@ -45,10 +49,12 @@ SIDES = ('db.sqlite3-wal', 'db.sqlite3-shm', 'db.sqlite3-journal')
 NEEDED = ('db.sqlite3', 'protected', 'media')
 NAMES = (*NEEDED, '.env', 'backup-config.env', '.rclone.conf')
 # The numbered steps, for the tests that cut each one off.
-STEPS = ('1', '2', '3', '4', '5', '6', '7', '8', '9', '10')
+STEPS = ('1', '2', '3', '4', '5', 'in-place', '6', '7', '8', '9', '10')     # in-place: between 5 and 6
 SYSTEMCTL = '/usr/bin/systemctl' if os.path.exists('/usr/bin/systemctl') else '/bin/systemctl'
 CUT_OFF = 'A restore was cut off in the middle, by a power cut or by being stopped outright.'
 UNDO_CUT_OFF = 'An update that was undoing itself was cut off in the middle, by a power cut or by being stopped outright.'
+CHECK_CUT_OFF = ("The restore was cut off while Murphy's Bench was being checked with the restored data, so the "
+                 'restored data was kept: someone may already have worked in it.')
 
 
 class RestoreError(Exception):
@@ -197,6 +203,10 @@ def safe_to_run(app, rec):
         return False
     if rec.get('kind') == 'update':
         return data == 'restored'
+    if rec.get('step') == 'in-place':
+        # Swapped, and not yet written down as being checked. Whatever opens it now could be worked in,
+        # and a check after that would take its starting point too late: "checking" comes first (Mike, Dec 5).
+        return False
     if rec.get('step') == 'swapping' or rec.get('renaming_back'):
         # Committed to going back: whatever was done on the restored data meanwhile would be taken
         # back with it, so MB may run only once it is back (CodeRabbit on #128).
@@ -208,9 +218,10 @@ def left_to_a_job(rec):
     """Whether what is left to do is not renames: checking the sign-in page, telling the panel, removing
     the record. MB itself, starting, does none of that (Mike, Dec 5: "Yes, simplify it"); it only puts
     the data back together, the way the record has committed to. The restore, or the next of MB's
-    background jobs, does the rest."""
+    background jobs, does the rest. Except one word: found "in place, not checked", MB writes "checking"
+    before it starts, so that the restore is kept (Mike, Dec 5, decision 5)."""
     step = rec.get('step')
-    return (step in ('in-place', 'telling') or (step == 'decided' and rec.get('decision') == 'keep')
+    return (step in ('checking', 'telling') or (step == 'decided' and rec.get('decision') == 'keep')
             or (step in ('about-to-stop', 'stopping') and rec.get('kind') == 'restore'))
 
 
@@ -548,19 +559,29 @@ class _Finish:
                     continue
                 self.telling(False, 'Nothing was changed.', start=self.rec.get('running_before', True))
             elif step == 'swapping':
-                if not self.jobs:
-                    self.alone()
+                # Done already, it goes straight on: nothing to wait for. Not done, MB is stopped first, and
+                # only then is it waited for: a running MB would hold its share for good (decision 6).
+                if self.data() != ('restored' if kind == 'update' else 'live'):
+                    self.renames_ahead()
+                    _forward(self.app, self.rec) if kind == 'update' else _back(self.app, self.rec)
                 if kind == 'update':
-                    _forward(self.app, self.rec)
                     self.decide('keep', '')
                 else:
-                    _back(self.app, self.rec)
                     self.telling(False, 'Your data was put back as it was.', undone=True)
             elif step == 'in-place':
+                # Written down before MB starts on it: from here, people may work in it (decision 4).
+                self.write(step='checking')
+                if self.by == 'mb':
+                    continue                     # MB itself checks nothing: the next job does
                 self.let_go_of_jobs()
                 _reached('6')
                 self.started = _start_mb()
                 self.check(_wait_for_sign_in(self.app) if self.started else '000')
+            elif step == 'checking':
+                # Cut off during the check, before it decided. Someone may already have worked in it, and a
+                # check now would measure "work" from too late, so it stays. Never a new starting point.
+                self.rec['cut_off_check'] = True
+                self.decide('keep', CHECK_CUT_OFF)
             elif step == 'decided':
                 if self.rec['decision'] == 'keep':
                     self.keep()
@@ -573,6 +594,20 @@ class _Finish:
                 return self.tell()
             else:
                 raise RestoreError(f'the record names a step this version does not know: {step}')
+
+    def data(self):
+        try:
+            return whole(self.app, self.rec)
+        except (KeyError, TypeError):
+            return None
+
+    def renames_ahead(self):
+        """Renames still to make: MB stopped first (MB itself, starting, is not running yet), then the
+        maintenance lock to this one alone."""
+        if not self.jobs:
+            self.stop_mb()
+            self.started = False
+            self.alone()
 
     def leave_to_the_next_job(self):
         """MB itself has put the data back together; the next of its jobs does the rest. It is no longer
@@ -630,6 +665,7 @@ class _Finish:
             self.decide('keep', '')                        # an update undoing itself never goes back
         else:
             self.write(step='in-place')
+            _reached('in-place')
 
     # Step 7 --------------------------------------------------------------------------------------
     def check(self, code):
@@ -650,33 +686,20 @@ class _Finish:
                         f'The sign-in page did not load with the restored data (HTTP {code}).')
 
     def decide(self, decision, why):
-        self.write(step='decided', decision=decision, why=why, checked=self.rec.get('checked', ''))
+        self.write(step='decided', decision=decision, why=why, checked=self.rec.get('checked', ''),
+                   cut_off_check=self.rec.get('cut_off_check', False))
         _reached('7')
 
     def keep(self):
-        """The decision is to keep it: written down already, and never taken again."""
+        """The decision is to keep it: written down already, and never taken again. Whether the panel may
+        say it worked is settled at step 9, by what the page answers then."""
         why, kind = self.rec.get('why', ''), self.rec['kind']
         if kind == 'update':
-            code = self.rec.get('checked') or ''
-            started = True
-            if not code:
-                self.let_go_of_jobs()
-                started = self.started = _start_mb()
-                code = _wait_for_sign_in(self.app) if started else '000'
-            if not started:
-                # Said, and kept: done only once MB runs and its page has been asked for. The next start
-                # does that (CodeRabbit on #128).
-                why = ("The data from before the update is back in place, but Murphy's Bench did not start. Run: "
-                       f'sudo {SYSTEMCTL} start murphys-bench. Until it runs, this is not finished.')
-                if self.by != 'restore':
-                    _tell(self.app, 'failed', f'{UNDO_CUT_OFF} {why}', self.rec['safe'])
-                self.rec['message'] = why
-                _write(self.app, self.rec)
-                raise RestoreError("Murphy's Bench could not be started")
-            elif code and code != '200':
-                why = f'The data from before the update is back in place, but the sign-in page does not load (HTTP {code}).'
-            message = why or 'The data from before the update is back in place.'
-        elif not why:
+            # Worked only if the page loads; if not, it says so and finishes (Mike, Dec 7).
+            return self.telling(True, 'The data from before the update is back in place.', failed=False, page='either')
+        if self.rec.get('cut_off_check'):
+            return self.telling(True, why, failed=True, page='either')
+        if not why:
             message = f'restored from {self.rec.get("name") or Path(self.rec.get("archive", "")).name}'
         elif why.startswith('the sign-in page does not load'):
             message = f'The backup is in place, but {why}.'
@@ -707,33 +730,68 @@ class _Finish:
                 return self.decide('keep', f'{why[:-1]}, but the restored data was already being worked on, so it '
                                            'was kept.')
             self.write(renaming_back=True)
-        elif not self.jobs:
-            self.alone()
-        _back(self.app, self.rec)
+        if self.data() != 'live':
+            self.renames_ahead()          # all back already: straight on, without waiting (decision 6)
+            _back(self.app, self.rec)
         self.telling(False, f'{why} Your data was put back as it was.', undone=True)
 
     # Step 9 and 10 -------------------------------------------------------------------------------
-    def telling(self, kept, message, failed=True, start=True, undone=False):
+    def telling(self, kept, message, failed=True, start=True, undone=False, page=''):
+        """The outcome, written down. `page`: 'must' (it says the restore worked, so the page has to load
+        before it is finished), 'either' (it worked if the page loads, and says it did not if not), or
+        'say' (any other ending: what the page answers is said, and it finishes). Mike, Dec 7."""
         if not kept and self.by == 'restore' and self.why and message in ('Nothing was changed.',
                                                                          'Your data was put back as it was.'):
             message = f'{self.why} {message}'
-        if kept and failed:
-            message = f'{message} What was live before is in {self.rec["safe"]}.'
-        self.write(step='telling', kept=kept, state='failed' if failed or not kept else 'succeeded',
-                   message=message, start=start, undone=undone)
+        state = 'failed' if failed or not kept else 'succeeded'
+        self.write(step='telling', kept=kept, state=state, message=message, start=start, undone=undone,
+                   page=page or ('must' if state == 'succeeded' else 'say'))
         _reached('9')
+
+    def mb_is_up(self):
+        """Step 9: MB running, started again if it is not, and its page asked for; asked again after any
+        restart, and running still once it has answered. What the page answered, or None when MB will
+        not run. Nothing is believed that was not just looked at (decision 7)."""
+        for _ in range(3):
+            if not _is_active():
+                log('starting murphys-bench...')
+                if not _start_mb():
+                    return None
+            code = _wait_for_sign_in(self.app)
+            if _is_active():
+                return code
+            log('it stopped after its page was asked for; starting it again')
+        return None
+
+    def not_finished(self, message, because):
+        """Said, and the record kept: the next start, or job, finishes it."""
+        message += f' {because} Until then, this restore is not finished.'
+        if self.rec['kind'] == 'restore' or self.by != 'restore':
+            _tell(self.app, 'failed', message, self.rec['safe'] if self.rec['kept'] else '',
+                  ' '.join(self.rec.get('notes') or []))
+        raise RestoreError(because)
 
     def tell(self):
         rec, app = self.rec, self.app
         self.let_go_of_jobs()
-        message, state = rec['message'], rec['state']
-        if rec.get('start') and not self.started and not _start_mb():
-            # Said, and kept: the record goes only once MB runs. The next start finishes it.
-            message += (f" Murphy's Bench could not be started: run sudo {SYSTEMCTL} start murphys-bench. Until it "
-                        'runs, this restore is not finished.')
-            if rec['kind'] == 'restore' or self.by != 'restore':
-                _tell(app, 'failed', message, rec['safe'] if rec['kept'] else '', ' '.join(rec.get('notes') or []))
-            raise RestoreError("Murphy's Bench could not be started")
+        message, state, page = rec['message'], rec['state'], rec.get('page') or 'say'
+        if rec.get('start'):
+            code = self.mb_is_up()
+            if code is None:
+                self.not_finished(message, "Murphy's Bench could not be started: run "
+                                           f'sudo {SYSTEMCTL} start murphys-bench.')
+            if code != '200' and page == 'must':
+                self.not_finished(message, f'The sign-in page does not load (HTTP {code}); it is asked again '
+                                           'within a few minutes.')
+            if page == 'either':
+                state = 'succeeded' if code == '200' else 'failed'
+                if rec.get('cut_off_check') and code == '200':
+                    message += ' The sign-in page loads.'
+            # Unless it already says so, of the very data that stays (kept with the page known not to load).
+            if code != '200' and not (rec['kept'] and f'(HTTP {code})' in message):
+                message += f' The sign-in page does not load (HTTP {code}).'
+        if rec['kept'] and state == 'failed' and 'What was live before' not in message:
+            message = f'{message} What was live before is in {rec["safe"]}.'
         if self.by != 'restore':
             message = f'{UNDO_CUT_OFF if rec["kind"] == "update" else CUT_OFF} {message}'
         kept = rec['safe'] if rec['kept'] else ''

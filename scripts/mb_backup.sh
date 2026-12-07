@@ -19,11 +19,14 @@
 #   mb_backup.sh                       full run: build → ship to all ENABLED dests → prune → delete
 #   mb_backup.sh --only onsite,offsite ship only to the listed enabled dest(s) (scheduler uses this
 #                                      to honour each destination's independent schedule)
-#   mb_backup.sh --staging-only OUT    build+verify a LOCAL tarball at OUT and stop.
+#   mb_backup.sh --staging-only OUT [NAME_FILE]
+#                                      build+verify a LOCAL tarball at OUT and stop.
 #                                      No ship/prune/delete, no destination required, no
 #                                      status/healthcheck. Used by update.sh as its
 #                                      pre-migrate rollback point (a same-box safety net,
-#                                      distinct from the off-box backup).
+#                                      distinct from the off-box backup). Marked incomplete
+#                                      like any other (OUT then ends -incomplete.tar.gz), and
+#                                      the name it really used is written to NAME_FILE.
 set -euo pipefail
 
 # APP is overridable (MB_BACKUP_APP) only so the test suite can point this
@@ -44,11 +47,13 @@ ARCHIVE="$STAGE/mb-backup-$NOW.tar.gz"
 
 # Arg parsing: --staging-only OUT (local rollback tarball) or --only CSV (dest subset).
 STAGING_ONLY=0
+NAME_FILE=""
 ONLY=""   # empty = all enabled destinations
 if [ "${1:-}" = "--staging-only" ]; then
     STAGING_ONLY=1
     [ -n "${2:-}" ] || { echo "mb_backup.sh --staging-only requires an output path" >&2; exit 2; }
     ARCHIVE="$2"
+    NAME_FILE="${3:-}"
 elif [ "${1:-}" = "--only" ]; then
     [ -n "${2:-}" ] || { echo "mb_backup.sh --only requires a dest list (onsite,offsite)" >&2; exit 2; }
     ONLY=",${2},"   # e.g. ",onsite,offsite,"
@@ -301,8 +306,9 @@ tar -tzf "$RUN/archive.tar.gz" >/dev/null 2>&1 || fail "archive verify (tar -t) 
 tar -tzf "$RUN/archive.tar.gz" | grep -qx "db-$TS.sqlite3" || fail "archive missing DB snapshot member"
 step 5
 # Marked in its name, where anyone looking at a destination sees it, and clearing out can tell
-# without opening it. (An update's own snapshot keeps the name update.sh gave it.)
-if [ "$INCOMPLETE" = 1 ] && [ "$STAGING_ONLY" = "0" ]; then
+# without opening it. An update's own snapshot too: the Restore panel offers it like any other, and
+# says what it lacks (decision 8). The update is told the name it really has, below.
+if [ "$INCOMPLETE" = 1 ]; then
     ARCHIVE="${ARCHIVE%.tar.gz}-incomplete.tar.gz"
     log "the server had already lost files this backup cannot hold, so it is marked incomplete"
 fi
@@ -316,6 +322,9 @@ log "archive ok: $ARCHIVE_SIZE ($ARCHIVE)"
 # No off-box ship, no prune, no delete, no status/healthcheck.
 if [ "$STAGING_ONLY" = "1" ]; then
     log "staging-only: kept local rollback tarball at $ARCHIVE"
+    if [ -n "$NAME_FILE" ]; then
+        printf '%s\n' "$ARCHIVE" > "$NAME_FILE" || fail "could not write the archive's name to $NAME_FILE"
+    fi
     exit 0
 fi
 

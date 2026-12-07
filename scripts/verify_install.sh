@@ -332,8 +332,10 @@ if [ "${SKIP_ROLLBACK_DRILL:-0}" = 1 ]; then
     echo "  SKIP  rollback drill disabled by SKIP_ROLLBACK_DRILL=1"
 else
     drill_tarball="$APP/backups/verify-rollback-drill.tar.gz"
-    rm -f "$drill_tarball"
-    if "$APP/scripts/mb_backup.sh" --staging-only "$drill_tarball" >/dev/null 2>&1 \
+    rm -f "$drill_tarball" "${drill_tarball%.tar.gz}-incomplete.tar.gz" "$APP/logs/drill-name"
+    # The backup says the name it used: it ends -incomplete.tar.gz if the server had lost files.
+    if "$APP/scripts/mb_backup.sh" --staging-only "$drill_tarball" "$APP/logs/drill-name" >/dev/null 2>&1 \
+       && drill_tarball="$(cat "$APP/logs/drill-name")" && rm -f "$APP/logs/drill-name" \
        && [ -f "$drill_tarball" ]; then
         # A drill that only proves restore.sh EXITS 0 proves the privileges, not
         # the rollback. Real rollback runs after a failed migration has already
