@@ -24523,6 +24523,7 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
                     wrong.append(f'MB started at boot on {one.looks()}')
                 with open(one.folder / 'service', 'a') as f:
                     f.write('start\n')
+        left_over = restore.read(one.app)
         one.recover()                                  # the next of its jobs
         state, status, record = one.looks(), _status(one), restore.read(one.app)
         if record is not None:
@@ -24534,7 +24535,7 @@ def test_a_restore_cut_off_at_any_step_finishes(fast_template, tmp_path, case, h
         # Cut off while unpacking, the folder it unpacked into is deleted by the next restore.
         if [x for x in one.leftovers() if not (x.startswith('.restore-') and _step_number(step) <= 2)]:
             wrong.append(f'left behind {one.leftovers()}')
-        if (status or _step_number(step) >= 3) and not (case == 'update' and not status):
+        if (status or _step_number(step) >= 3) and not (case == 'update' and not status and left_over is None):
             # Every restore that wrote anything down says how it ended. (An update undoing itself says
             # so in the Update panel, unless it was cut off and finished by somebody else.)
             message = status.get('message', '')
@@ -25498,13 +25499,14 @@ def test_going_back_survives_a_power_cut_too(tmp_path, monkeypatch, small_swaps)
     root = tmp_path / 'app'
     live = 'live live live live live live live live'
     monkeypatch.setattr(restore, '_service', lambda verb: True)
-    _track_running(monkeypatch, restore)
+    running = _track_running(monkeypatch, restore)
     monkeypatch.setattr(restore, '_wait_for_sign_in', lambda app: '200')
     monkeypatch.setattr(restore.os, 'sync', lambda: None)
     real = {name: getattr(restore.os, name) for name in ('rename', 'replace', 'unlink', 'rmdir')}
     after = 0
     while True:
         after += 1
+        running[0] = False                    # every trial starts with MB stopped (CodeRabbit CLI)
         for name, function in real.items():
             monkeypatch.setattr(restore.os, name, function)
         _swap_folder(root)
@@ -26120,6 +26122,11 @@ def test_an_update_snapshot_missing_a_lost_file_is_marked_and_the_undo_finds_it(
     with patch.object(restore_ops, 'backups_dir', lambda: app / 'backups'):
         listed, = [a for a in restore_ops._list_local() if a['name'] == undo.name]
     assert listed['incomplete'] is True
+    # Gone from the live data after the snapshot (CodeRabbit CLI): only the snapshot can bring it back.
+    con = sqlite3.connect(app / 'db.sqlite3')
+    con.execute("DELETE FROM attachments WHERE file = 'kept/lost.jpg'")
+    con.commit()
+    con.close()
     # And an update undoing itself restores from it, as update.sh hands it over.
     (app / 'logs' / 'operation.lock').write_text('')
     undone = subprocess.run(['bash', '-c', 'set -e; exec 7<logs/operation.lock; flock -n 7; '
