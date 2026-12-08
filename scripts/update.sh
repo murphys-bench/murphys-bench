@@ -75,7 +75,7 @@ mkdir -p logs
 exec 7<logs/operation.lock
 flock -n 7 || fail "a restore, an install or another update is running. NOTHING HAS BEEN CHANGED. Try again when it has finished."
 # A restore that was interrupted comes first: what is live may be a mix (core/restore.py).
-if [ -e logs/restore-in-progress ]; then fail "a restore was interrupted. Run it again: $(cat logs/restore-in-progress). NOTHING HAS BEEN CHANGED."; fi
+if [ -e logs/restore-in-progress ]; then fail "restore failed. NOTHING HAS BEEN CHANGED."; fi
 
 
 # 0) PRE-FLIGHT: never begin an update we cannot finish OR undo.

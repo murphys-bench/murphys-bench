@@ -68,8 +68,7 @@ elif bundled.get('TIMEZONE'):
         zoneinfo.ZoneInfo(bundled['TIMEZONE'])
         os.environ['TIMEZONE'] = bundled['TIMEZONE']
     except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError):
-        notes.append(f"This server does not know the backup's time zone ({bundled['TIMEZONE']}). "
-                     'Check the time zone in Settings > Company.')
+        notes.append(f"This server does not know the backup's time zone ({bundled['TIMEZONE']}).")
 
 sys.path.insert(0, str(APP))
 os.environ['DJANGO_SETTINGS_MODULE'] = 'murphys_bench.settings'
@@ -88,8 +87,8 @@ loader = MigrationLoader(connection)
 newer = sorted(name for app, name in loader.applied_migrations
                if app == 'core' and (app, name) not in loader.disk_migrations)
 if newer:
-    refuse("This backup is from a newer version of Murphy's Bench than the one installed here. "
-           f'Update first, then restore it. (Unknown here: {", ".join(newer)}.)')
+    refuse("This backup is from a newer version of Murphy's Bench than the one installed here "
+           f'(unknown here: {", ".join(newer)}).')
 
 # ── The key ─────────────────────────────────────────────────────────────────
 # Before migrating: a migration that moves a secret reads it and saves it again, and with the
@@ -100,13 +99,10 @@ opened, shut = count_encrypted(DB, settings.FIELD_ENCRYPTION_KEY, encrypted_colu
 if shut and not ACCEPT_UNREADABLE:
     how_many = 'The' if not opened else f'{shut} of the {opened + shut}'
     refuse(f'{how_many} passwords and other private details saved in this backup were encrypted with a '
-           'different key than the one this server has, and restoring would leave them unreadable. Put '
-           "the key they were saved with in .env as FIELD_ENCRYPTION_KEY, or run scripts/restore.sh on "
-           "the server with --with-env to use the backup's own .env. If that key is lost for good, "
-           '--accept-unreadable restores everything else.')
+           'different key than the one this server has, and restoring would leave them unreadable.')
 if shut:
     notes.append(f'{shut} of the {opened + shut} saved passwords and private details cannot be read with '
-                 "this server's encryption key. Enter those again.")
+                 "this server's encryption key.")
 elif opened:
     print('the encryption key opens every password saved in this backup')
 
@@ -125,8 +121,7 @@ backup_ops.rclone_conf_path = lambda: NEW / '.rclone.conf'
 try:
     backup_ops.render_config(SiteSettings.get())
 except backup_ops.BackupConfigError as exc:
-    notes.append(f'SCHEDULED BACKUPS ARE OFF: the backup settings could not be put in place ({exc}). Open '
-                 'Settings > Maintenance, check them, and save.')
+    notes.append(f'Scheduled backups are off: the backup settings could not be put in place ({exc}).')
 connection.close()
 
 # Only the main file goes live, so everything has to be in it.
@@ -152,5 +147,5 @@ disk = os.lstat(APP).st_dev
 for name in ('protected', 'media'):
     live = APP / name
     if os.path.lexists(live) and os.lstat(live).st_dev != disk:
-        refuse(f'{live} is a disk of its own, so a restore cannot put the backup in its place. Unmount it first.')
+        refuse(f'{live} is a disk of its own, so a restore cannot put the backup in its place.')
 (WORK / 'notes').write_text(''.join(f'{n}\n' for n in notes))

@@ -162,8 +162,8 @@ bad release self-heals to the last good state instead of leaving the box broken.
 > Rolling back restores `protected/` + `media/` from the pre-update snapshot too,
 > so any file written during the brief mid-deploy failure window is discarded —
 > that's the intended "revert to last stable." A restore keeps no copy of what it
-> replaces. If one is interrupted (power cut, killed), Murphy's Bench will not start
-> until the same restore is run again; `logs/restore-in-progress` says the command.
+> replaces. If it says "Restore failed", see "When it says Restore failed" in
+> `docs/bookstack/05-backup-and-disaster-recovery.md`.
 
 ## In-app updates (Settings → Maintenance → Software updates)
 

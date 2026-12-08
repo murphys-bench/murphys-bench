@@ -45,7 +45,7 @@ def not_during_a_restore():
         # lock held, so none can be replacing the data meanwhile.
         why = restore_swap.refusal(settings.BASE_DIR)
         if why:
-            raise CommandError(f'{why} Not starting.')
+            raise CommandError(why)
         yield
     finally:
         os.close(fd)

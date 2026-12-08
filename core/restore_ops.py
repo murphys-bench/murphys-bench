@@ -26,12 +26,11 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import backup_ops, restore, restore_swap
+from . import backup_ops, restore_swap
 
 # mb_backup.sh writes mb-backup-YYYYMMDD-HHMMSS-0800.tar.gz, the server's offset from UTC
 # last (older versions left it out), and -incomplete before .tar.gz when the server had already
@@ -100,46 +99,29 @@ def has_offset(name: str) -> bool:
     return bool(m and m[3])
 
 
-FULL = 50 * 1024 * 1024        # free bytes under which the disk is said to be nearly full
-
-
-def _disk_full() -> bool:
-    try:
-        return shutil.disk_usage(_base_dir()).free < FULL
-    except OSError:
-        return False
-
-
 def read_status() -> dict:
+    """Running, succeeded or failed, and when: nothing more (Mike, Dec 7). What happened is in
+    logs/restore.log; what to do about it is in the user docs."""
     try:
         status = json.loads(status_path().read_text())
     except Exception:
         status = {}
+    shown = {'state': status.get('state', ''), 'at': status.get('at', '')}
     # The lock first: a restore removes its marker before it lets go, so a marker still there once
     # nobody holds the lock is from one that was interrupted (core/restore.py).
-    if not operation_running():
-        why = restore_swap.refusal(_base_dir())
-        if why:
-            full = ' The disk has almost no free space left: free some first.' if _disk_full() else ''
-            return {'state': 'failed', 'kept': '', 'note': '', 'at': status.get('at', ''), 'message': f'{why}{full}'}
+    if not operation_running() and restore_swap.refusal(_base_dir()):
+        return {**shown, 'state': 'failed'}
     if not status:
         return {}
-    if status.get('state') == 'running' and not is_running():
+    if shown['state'] == 'running' and not is_running():
         try:
             again = json.loads(status_path().read_text())
         except Exception:
             again = status
         if again.get('state') != 'running':
-            return again                        # it ended between the two reads (CodeRabbit on #128)
-        if restore.marker_path(_base_dir()).exists():
-            # It wrote its marker between the reads, and was cut off: not "nothing was changed".
-            return read_status()
-        # It ended without saying how: cut off while it got ready, or a disk too full to write its result
-        # after the data was replaced. Not enough to say which (outside review of #128).
-        full = ' The disk has almost no free space left.' if _disk_full() else ''
-        status.update(state='unknown', kept='', note='', message='The restore ended without recording its result. '
-                                                                 f'Check the restore log, logs/restore.log.{full}')
-    return status
+            return {'state': again.get('state', ''), 'at': again.get('at', '')}   # it ended between the reads
+        shown['state'] = 'failed'          # it ended without saying how it ended
+    return shown
 
 
 def is_running() -> bool:

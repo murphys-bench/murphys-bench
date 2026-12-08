@@ -189,7 +189,7 @@ flock -s -w 1200 8 || fail "a restore was still running after 20 minutes"
 step 1
 # A restore that was interrupted may have left a mix: nothing of it is copied. Looked for with the
 # lock held, so none can be replacing the data meanwhile.
-if [ -e "$APP/logs/restore-in-progress" ]; then fail "a restore was interrupted. Run it again: $(cat "$APP/logs/restore-in-progress")"; fi
+if [ -e "$APP/logs/restore-in-progress" ]; then fail "restore failed"; fi
 
 # One copy of where backups go, for the whole run. The settings can be changed, or restored,
 # while a long upload is under way, and the old backups would then be cleared out of a place this

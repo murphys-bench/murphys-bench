@@ -100,11 +100,12 @@ def _write_file(path, text):
     _sync_folder(path.parent)
 
 
-def _tell(app, state, message, note=''):
-    """For the Restore panel. Not in an update's undo: the Update panel is told by update.sh."""
+def _tell(app, state):
+    """For the Restore panel: running, succeeded or failed, nothing more (Mike, Dec 7). What happened is in
+    logs/restore.log; what to do about it is in the user docs. Not in an update's undo: the Update panel is
+    told by update.sh."""
     _write_file(Path(app) / 'logs' / 'restore-status.json', json.dumps({
-        'state': state, 'message': message, 'kept': '', 'note': note,
-        'at': datetime.datetime.now(datetime.timezone.utc).isoformat()}))
+        'state': state, 'at': datetime.datetime.now(datetime.timezone.utc).isoformat()}))
 
 
 # ── MB, the service ───────────────────────────────────────────────────────────
@@ -319,7 +320,7 @@ def _operation_lock(app):
         return by == 'update'
     fd = _open_lock(app, 'operation.lock')
     if not _take(fd, 0):
-        raise _Refused('An update, an install or another restore is running. Try again when it has finished.')
+        raise _Refused('An update, an install or another restore is running.')
     return False
 
 
@@ -337,7 +338,7 @@ def _prepare(app, opts, work):
     if not database:
         raise _Refused('There is no database in this backup file.')
     if subprocess.run(['tar', '-xzf', archive, '-C', str(new)]).returncode != 0:
-        raise _Refused('The backup could not be unpacked. Is the disk full?')
+        raise _Refused('The backup could not be unpacked.')
     os.rename(new / database, new / 'db.sqlite3')
     # .env: automatic unless the caller forced it either way. Rebuilding on a fresh box has no live
     # .env, so the bundled one is the only key that can open what was just restored. Rolling back on
@@ -379,8 +380,16 @@ def _not_in_the_way(app, archive):
     folders = [app / name for name in REPLACED] + list(app.glob('.restore-*'))
     for folder in folders:
         if folder.resolve() in archive.parents:
-            raise _Refused(f'The backup is inside {folder}, which a restore replaces. Move it into '
-                           f'{app / "backups"} and restore it from there.')
+            raise _Refused(f'The backup is inside {folder}, which a restore replaces.')
+
+
+def _logged(app, line):
+    """What happened, in logs/restore.log, for a restore run from the command line too."""
+    try:
+        with open(app / 'logs' / 'restore.log', 'a') as f:
+            f.write(f'{time.strftime("%F %T %z")} restore: {line}\n')
+    except OSError:
+        pass
 
 
 def _again(opts, with_env):
@@ -412,7 +421,7 @@ def _stop_and_wait(app):
             if not holders:
                 return fd
             time.sleep(1)
-        raise RestoreError(f'Another program has the database open (process {" ".join(holders)}). Close it.')
+        raise RestoreError(f'Another program has the database open (process {" ".join(holders)}).')
     except BaseException:
         # Let go, whatever ended it (told to stop included), before MB is started again (CodeRabbit on #128).
         os.close(fd)
@@ -513,9 +522,8 @@ def run(argv):
             raise
         outcome = 'Nothing was changed.'
         if replacing or before:
-            outcome = (f"Murphy's Bench will not start until it is run again: {again or before}" if replacing else
-                       "An earlier restore was interrupted, so Murphy's Bench cannot start again until a restore "
-                       f'finishes: {before}')
+            outcome = ('The data was partly replaced. The restore is marked as interrupted.' if replacing else
+                       'An earlier restore is still marked as interrupted.')
             if work is not None and not replacing:
                 shutil.rmtree(work, ignore_errors=True)
         else:
@@ -530,12 +538,13 @@ def run(argv):
                     _sync_folder(marker_path(app).parent)
                 except OSError as gone:
                     outcome = (f'Nothing was changed, but the marker {marker_path(app)} could not be removed '
-                               f"({gone.strerror}), so Murphy's Bench will not start until it is.")
+                               f'({gone.strerror}).')
             if stopping and not _start_mb():
-                outcome += f" Murphy's Bench could not be started again: run sudo {SYSTEMCTL} start murphys-bench."
+                outcome += " Murphy's Bench could not be started again."
         _say_failed(why, outcome)
+        _logged(app, f'{why} {outcome}')
         try:
-            tell('failed', f'{why} {outcome}')
+            tell('failed')
         except OSError:
             pass
         return 1
@@ -544,22 +553,16 @@ def run(argv):
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, signal.SIG_IGN)
     shutil.rmtree(work, ignore_errors=True)
-    # Said before the marker goes: cut off from here, the data is restored and starting MB is all that is
-    # left, and the panel says so (plan section 0, step 6; CodeRabbit on #128).
-    try:
-        tell('failed', f"The data is restored from {name}, but Murphy's Bench may not have been started: "
-                       f'run sudo {SYSTEMCTL} start murphys-bench. If it says a restore was interrupted, run {again}')
-    except OSError:
-        pass
     try:
         marker_path(app).unlink(missing_ok=True)
         _sync_folder(marker_path(app).parent)
     except OSError as exc:
         why = (f'The data is restored from {name}, but the marker {marker_path(app)} could not be removed '
-               f"({exc.strerror or exc}), so Murphy's Bench will not start. Remove it, then start Murphy's Bench.")
+               f'({exc.strerror or exc}).')
         _say_failed(why)
+        _logged(app, why)
         try:
-            tell('failed', why)
+            tell('failed')
         except OSError:
             pass
         return 1
@@ -571,25 +574,20 @@ def run(argv):
         try:
             archive.unlink(missing_ok=True)
         except OSError as exc:              # never in the way of starting MB (CodeRabbit CLI)
-            log(f'the downloaded copy {archive} could not be removed ({exc.strerror or exc}); delete it by hand')
+            log(f'the downloaded copy {archive} could not be removed ({exc.strerror or exc})')
     log('starting murphys-bench...')
     code = _wait_for_sign_in(app) if _start_mb() else None
     if code == '200':
         state, message = 'succeeded', f'restored from {name}'
     elif code is None:
-        state, message = 'failed', (f"The data is restored from {name}, but Murphy's Bench could not be started: "
-                                    f'run sudo {SYSTEMCTL} start murphys-bench.')
+        state, message = 'failed', f"The data is restored from {name}, but Murphy's Bench could not be started."
     else:
         state, message = 'failed', f'The data is restored from {name}, but the sign-in page does not load (HTTP {code}).'
+    _logged(app, ' '.join([message, *notes]))
     try:
-        tell(state, message, ' '.join(notes))
+        tell(state)
     except OSError as exc:
         log(f'the Restore panel could not be told ({exc.strerror or exc})')
-    try:
-        with open(app / 'logs' / 'restore.log', 'a') as f:
-            f.write(f'{time.strftime("%F %T %z")} restore: {message}\n')
-    except OSError:
-        pass
     for note in notes:
         print(f'RESTORE NOTE: {note}')
     if state != 'succeeded':

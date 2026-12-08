@@ -40,6 +40,8 @@ finish() {  # state, message, kept, note
     # systemd stops watching for the button, until someone resets it by hand, when the job
     # runs more than 5 times in 10 seconds. A refusal takes less than one, so stretch it.
     if [ "$SECONDS" -lt 3 ]; then sleep $((3 - SECONDS)); fi
+    # What happened goes to the log; the panel shows only the state (Mike, Dec 7).
+    [ -n "${2:-}" ] && echo "$(date '+%F %T %z') restore: $2" >> "$APP/logs/restore.log"
     write_status "$1" "$2" "${3:-}" "${4:-}"
     rm -f "$TRIGGER"
     [ "$1" = "succeeded" ] && exit 0 || exit 1
@@ -52,7 +54,7 @@ finish() {  # state, message, kept, note
 mkdir -p logs
 [ -e logs/operation.lock ] || : > logs/operation.lock
 exec 7<logs/operation.lock
-flock -n 7 || finish failed "An update, an install or another restore is running. Try again when it has finished. Nothing was changed."
+flock -n 7 || finish failed "An update, an install or another restore is running. Nothing was changed."
 # Taken, so that a server that goes down during this does not start it over by itself when it is back.
 REQUEST="$(mktemp)"
 # A download is kept while an interrupted restore's marker names it: running that again needs it (CodeRabbit on #128).
@@ -101,7 +103,7 @@ print(backup_ops.onsite_remote_target(site) if which == 'onsite'
     # fails partway must not take it with it.
     DOWNLOAD="$(mktemp "$APP/backups/.download-XXXXXX")" || finish failed "could not make room to download $NAME"
     if ! "$RCLONE" --config "$RCLONE_CONF" copyto "$REMOTE/$NAME" "$DOWNLOAD" 2>>"$APP/logs/restore.log"; then
-        finish failed "could not download $NAME from $SOURCE (see logs/restore.log)"
+        finish failed "could not download $NAME from $SOURCE"
     fi
     # Kept under its own name, as before, unless that name is taken; then it goes when this ends.
     if [ ! -e "$ARCHIVE" ] && mv -n "$DOWNLOAD" "$ARCHIVE" && [ ! -e "$DOWNLOAD" ]; then
@@ -126,6 +128,6 @@ rm -f "$TRIGGER"
 # say) does the panel still say "running"; core/restore_ops.read_status then says what it can.
 if [ "$rc" -ne 0 ] && [ "$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1])).get('state',''))" "$STATUS" 2>/dev/null)" = running ]; then
     WHY="$(sed -n 's/^RESTORE FAILED: //p' "$OUT" | tail -n 1)"
-    [ -e "$APP/logs/restore-in-progress" ] || finish failed "${WHY:-The restore stopped without saying why. See logs/restore.log.}"
+    [ -e "$APP/logs/restore-in-progress" ] || finish failed "${WHY:-The restore stopped without saying why.}"
 fi
 [ "$rc" -eq 0 ]

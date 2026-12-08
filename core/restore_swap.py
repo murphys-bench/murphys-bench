@@ -6,8 +6,9 @@ Two jobs, and nothing else:
    restore replaces the data only with that lock to itself, after stopping MB (core/restore.py,
    steps 4 and 5). So nothing that came through this door has the database open while it does.
 2. With the share held, it looks for logs/restore-in-progress, the marker of a restore that was
-   interrupted. While it is there, nothing starts: the data may be half the backup's and half the old
-   one's. Running the same restore again finishes the job (Mike, Dec 7, decision A).
+   interrupted. While it is there, nothing starts, and all it says is "Restore failed.": the data may be half
+   the backup's and half the old one's. Running the same restore again finishes the job (Mike, Dec 7,
+   decision A; the user docs say how).
 
 Standard library only, and no Django: murphys_bench/settings.py calls it before anything else.
 """
@@ -24,12 +25,12 @@ _SHARES = {}        # this process's share of each install's logs/maintenance.lo
 
 
 def refusal(app):
-    """Why nothing may start, or None."""
-    again = restore.interrupted(app)
-    if again is None or os.environ.get('MB_RESTORE_PREPARING') == '1':
+    """'Restore failed.' while an interrupted restore's marker is there, else None. Only that (Mike, Dec 7): what
+    to do is in the user docs."""
+    if not restore.marker_path(app).exists() or os.environ.get('MB_RESTORE_PREPARING') == '1':
         # The restore's own preparation step is let through: it is what finishes the job.
         return None
-    return f'A restore was interrupted. Run it again: {again}'
+    return 'Restore failed.'
 
 
 def held_share(app, patience=1800):
@@ -54,4 +55,4 @@ def before_anything_opens_the_database(app):
     try:
         held_share(app)
     except SwapError as exc:
-        raise SystemExit(f"Murphy's Bench is not starting. {exc}") from exc
+        raise SystemExit(str(exc)) from exc

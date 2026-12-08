@@ -171,9 +171,7 @@ fi
 # setup, with or without flock, and again under the lock (CodeRabbit on #128).
 interrupted_restore() {
     [ -e logs/restore-in-progress ] || return 0
-    local first=""
-    [ -x venv/bin/python ] || first=" (its Python is missing: first run python3 -m venv venv && venv/bin/pip install -r requirements.txt)"
-    fail "a restore was interrupted. Run it again${first}: $(cat logs/restore-in-progress)"
+    fail "restore failed"
 }
 interrupted_restore
 

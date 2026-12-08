@@ -23950,7 +23950,7 @@ def test_a_backup_from_before_an_update_is_brought_up_to_date(tmp_path):
     con.commit()
     con.close()
     assert _prepare(work, shifted)[0].returncode != 0
-    assert 'Update first, then restore it' in (work / 'why').read_text()
+    assert 'from a newer version' in (work / 'why').read_text()
     (tmp_path / 'junk.sqlite3').write_text('not a database')
     assert _prepare(work, tmp_path / 'junk.sqlite3')[0].returncode != 0
     assert 'damaged' in (work / 'why').read_text()
@@ -23969,7 +23969,7 @@ def test_backup_settings_that_cannot_be_put_in_place_are_said(server):
         for name in ('.env', 'protected', 'media'):
             tar.add(server.app / name, name)
     run, out = server.restore()
-    assert run.returncode == 0 and 'RESTORE NOTE: SCHEDULED BACKUPS ARE OFF' in out, out
+    assert run.returncode == 0 and 'RESTORE NOTE: Scheduled backups are off' in out, out
     assert not (server.app / 'backup-config.env').exists(), 'the old destination would be used'
 
 
@@ -23992,7 +23992,7 @@ def test_a_restore_stops_when_any_password_would_be_unreadable(tmp_path):
 
     run, new = _prepare(work, db, env=live)
     why = (work / 'why').read_text()
-    assert run.returncode != 0 and why.startswith('The passwords') and '--with-env' in why
+    assert run.returncode != 0 and why.startswith('The passwords') and 'unreadable' in why
     assert new.joinpath('db.sqlite3').read_bytes() == db.read_bytes(), 'it was changed before the key was checked'
 
     # The backup's own settings file brings its own key, and the note is no password.
@@ -24011,7 +24011,7 @@ def test_a_restore_stops_when_any_password_would_be_unreadable(tmp_path):
     assert run.returncode != 0 and re.match(r'\d+ of the \d+ passwords', (work / 'why').read_text())
     # The key is gone for good, and someone says so: the rest can be had, and it says what can't.
     run, _ = _prepare(work, db, accept=True, env=live)
-    assert run.returncode == 0 and 'Enter those again' in (work / 'notes').read_text()
+    assert run.returncode == 0 and 'cannot be read' in (work / 'notes').read_text()
 
 
 def test_the_key_check_counts_what_a_key_opens(tmp_path):
@@ -24337,17 +24337,14 @@ def test_a_restore_cut_off_at_any_step_is_finished_by_running_it_again(fast_temp
             looks = server.looks()
             assert looks == 'live' if n < 5 else looks not in ('live', 'restored'), looks     # at 5, half of each
             door = server.door()
-            assert door.returncode != 0 and 'A restore was interrupted. Run it again: ' in door.stderr, door.stderr
-            assert server.marker() in door.stderr
+            assert door.returncode != 0 and door.stderr.strip() == 'Restore failed.', door.stderr     # only that
         else:
             assert server.marker() is None, said
             if how in ('power', 'kill'):
                 assert server.looks() == ('restored' if n == 6 else 'live')
                 if n == 6:
-                    # Restored, MB not started: the panel says that starting it is all that is left.
-                    message = _status(server)['message']
-                    assert 'The data is restored from' in message and 'systemctl start murphys-bench' in message
-                    assert f'If it says a restore was interrupted, run {shlex.join([str(server.app / "scripts" / "restore.sh"), str(server.archive), "--keep-env"])}' in message
+                    # Restored, the marker gone, and MB not started yet: starting it is all that is left.
+                    assert server.service() == ['start', 'stop'], server.service()
             elif how == 'disk':
                 # Nothing is written after the marker that a full disk can stop: renames take no room.
                 ok = n >= 3
@@ -24380,7 +24377,7 @@ def test_a_run_again_that_is_refused_leaves_mb_down_on_what_was_interrupted(fast
         again = server.marker()
         refused = _cut_run(server, MB_RESTORE_TEST_CUT='1:share')
         assert refused.returncode == 1 and 'background job is still running' in refused.stderr, refused.stderr
-        assert 'cannot start again until a restore finishes' in refused.stderr
+        assert 'An earlier restore is still marked as interrupted.' in refused.stderr
         assert server.marker() == again and server.service()[-1] != 'start' and server.door().returncode != 0
         assert server.looks() not in ('live', 'restored') and not server.boot()
         _stop_holder(server)
@@ -24402,7 +24399,8 @@ def test_a_restore_told_to_stop_while_it_waits_lets_go_before_mb_starts(fast_tem
         assert _line_within(run.stdout, 'waiting for a background job', 120)
         run.send_signal(signal.SIGTERM)
         run.communicate(timeout=60)
-        assert run.returncode == 1 and 'It was told to stop. Nothing was changed.' in _status(server)['message']
+        assert run.returncode == 1 and _status(server)['state'] == 'failed'
+        assert 'It was told to stop. Nothing was changed.' in (server.app / 'logs' / 'restore.log').read_text()
         assert server.service() == ['start', 'stop', 'start'], 'MB got in: the lock was let go first'
         assert server.marker() is None and server.looks() == 'live'
     finally:
@@ -24470,7 +24468,7 @@ def test_a_backup_kept_inside_what_a_restore_replaces_is_refused(fast_template, 
         shutil.copy(server.archive, inside)
         run = _cut_run(server, str(server.app / 'scripts' / 'restore.sh'), str(inside), MB_RESTORE_TEST_CUT='5:kill')
         assert run.returncode == 1 and 'which a restore replaces' in run.stderr, run.stdout + run.stderr
-        assert 'Nothing was changed.' in run.stderr and str(server.app / 'backups') in run.stderr
+        assert 'Nothing was changed.' in run.stderr
         assert server.marker() is None and server.looks() == 'live' and server.service() == ['start']
         inside.unlink()
 
@@ -24503,9 +24501,8 @@ def test_the_panel_does_not_say_nothing_changed_when_a_restore_could_not_write_i
                           env=server.env(MB_RESTORE_TEST_CUT='5:disk'), capture_output=True, text=True, timeout=180)
     assert done.returncode == 0 and server.looks() == 'restored', done.stdout + done.stderr
     status = _panel_says(server, False)
-    assert status['state'] == 'unknown' and 'Nothing was changed' not in status['message'], status
-    page = render_to_string('core/partials/restore_status.html', {'restore_status': status})
-    assert 'Restore result unknown' in page and 'Check the restore log' in page
+    assert status['state'] == 'failed' and set(status) == {'state', 'at'}, status
+    assert 'Restore failed' in render_to_string('core/partials/restore_status.html', {'restore_status': status})
 
 
 def test_an_update_undo_cut_off_is_finished_by_running_it_again(fast_template, tmp_path):
@@ -24533,14 +24530,15 @@ def test_nothing_of_mb_starts_while_a_restore_is_interrupted(fast_template, tmp_
                           ('the backup', ['bash', 'scripts/mb_backup.sh']),
                           ('an update', ['bash', 'scripts/update.sh'])):
         done = subprocess.run(command, cwd=server.app, env=server.env(), capture_output=True, text=True, timeout=180)
-        assert done.returncode != 0 and again in done.stdout + done.stderr, (name, done.stdout + done.stderr)
+        said = done.stdout + done.stderr
+        assert done.returncode != 0 and ('Restore failed.' in said or 'restore failed' in said), (name, said)
+        assert again not in said, 'what to do is in the user docs, not here'
     assert 'NOTHING HAS BEEN CHANGED' in done.stderr
     # The installer, before it sets anything up (CodeRabbit on #128): its first failure is this one.
     shutil.copytree(_repo_root() / 'deploy', server.app / 'deploy')
     done = subprocess.run(['bash', 'scripts/install.sh'], cwd=server.app, env=server.env(), capture_output=True,
                           text=True, timeout=180)
-    assert done.returncode != 0 and done.stderr.startswith('INSTALL FAILED: a restore was interrupted'), done.stderr
-    assert again in done.stderr
+    assert done.returncode != 0 and done.stderr.strip() == 'INSTALL FAILED: restore failed', done.stderr
     assert server.looks() == 'live' and server.marker() == again
 
 
@@ -24561,8 +24559,7 @@ def _panel_says(server, full):
     from unittest.mock import patch
     from core import restore_ops
     with _PANEL, patch.object(restore_ops.backup_ops, '_base_dir', lambda: server.app), \
-            patch.object(restore_ops.backup_ops, '_logs_dir', lambda: server.app / 'logs'), \
-            patch.object(restore_ops, '_disk_full', lambda: full):
+            patch.object(restore_ops.backup_ops, '_logs_dir', lambda: server.app / 'logs'):
         return restore_ops.read_status()
 
 
@@ -24668,8 +24665,9 @@ def test_a_restore_stops_when_another_program_has_the_database_open(server):
     assert server.service() == ['start', 'stop', 'start'] and server.looks() == 'live' and server.marker() is None
 
 
-def test_the_restore_panel_says_what_happened(server):
-    """The wrapper behind the Restore button, and what the panel makes of it."""
+def test_the_restore_panel_says_only_running_succeeded_or_failed(server):
+    """Mike, Dec 7: the panel says Running, Succeeded or Failed, and when; what happened is in the log, and
+    what to do about it in the user docs."""
     import subprocess
     from django.template.loader import render_to_string
 
@@ -24678,19 +24676,19 @@ def test_the_restore_panel_says_what_happened(server):
         subprocess.run(['bash', str(server.app / 'scripts' / 'run_restore.sh')], cwd=server.app,
                        env=server.env(), capture_output=True, text=True, timeout=180)
         assert not (server.app / 'logs' / 'restore-trigger').exists()
-        status = json.loads((server.app / 'logs' / 'restore-status.json').read_text())
-        return status, render_to_string('core/partials/restore_status.html', {'restore_status': status})
-    # Nothing was replaced, so there is nothing to go back to.
+        status = _panel_says(server, False)
+        page = render_to_string('core/partials/restore_status.html', {'restore_status': status})
+        return status, re.sub(r'<[^>]+>', '', page).split()
     (server.app / 'backups' / 'mb-backup-20260101-000000.tar.gz').write_text('cut short')
     for archive, source, why in (('mb-backup-20260101-000000.tar.gz', 'local', 'damaged or incomplete. Nothing was changed.'),
                                  (server.archive.name, 'onsite', 'the onsite destination is not configured')):
-        status, page = press(archive, source)
-        assert status['state'] == 'failed' and why in status['message'] and status['kept'] == ''
-        assert 'What was there before' not in page
-    status, page = press(server.archive.name)
-    assert status['state'] == 'succeeded' and status['kept'] == '' and 'restored from' in page
-    assert 'Enter those again' in render_to_string('core/partials/restore_status.html', {
-        'restore_status': {**status, 'note': '3 saved passwords cannot be read. Enter those again.'}})
+        status, words = press(archive, source)
+        assert set(status) == {'state', 'at'} and status['state'] == 'failed' and words[:2] == ['Restore', 'failed']
+        assert why not in ' '.join(words) and why in (server.app / 'logs' / 'restore.log').read_text()
+    status, words = press(server.archive.name)
+    assert status['state'] == 'succeeded' and words[:2] == ['Restore', 'succeeded'], words
+    assert 'restored from' in (server.app / 'logs' / 'restore.log').read_text()
+    assert len(words) <= 8, words           # the word, and when: nothing about what to do
 
 
 def test_a_failed_download_leaves_a_backup_of_the_same_name_alone(server):
@@ -24863,7 +24861,7 @@ def test_an_update_that_undoes_itself_stays_on_the_data_from_before_it(server):
                          cwd=server.app, env=server.env(), capture_output=True, text=True, timeout=120)
     assert 'under the lock of the update' in run.stdout
     assert run.returncode != 0 and server.looks() == 'restored', run.stdout
-    assert "Murphy's Bench could not be started: run sudo" in run.stderr, run.stderr
+    assert "Murphy's Bench could not be started." in run.stderr and 'sudo' not in run.stderr, run.stderr
     assert server.marker() is None and server.service() == ['start', 'stop', 'refused', 'refused']
     assert not (server.app / 'logs' / 'restore-status.json').exists(), 'the Update panel is told by update.sh'
 
@@ -25270,9 +25268,8 @@ def test_a_restore_killed_while_getting_ready_does_not_hold_the_button_shut(tmp_
         (tmp_path / 'restore-status.json').write_text(json.dumps({'state': 'running', 'message': 'downloading'}))
         assert not restore_ops.is_running()
         status = restore_ops.read_status()
-        # Not "Nothing was changed": the panel cannot tell that (outside review of #128).
-        assert status['state'] == 'unknown' and 'without recording its result' in status['message'], status
-        assert 'Nothing was changed' not in status['message']
+        # Ended without saying how: failed, and nothing more (Mike, Dec 7).
+        assert status == {'state': 'failed', 'at': ''}, status
         restore_ops.request_restore('local', 'mb-backup-20261201-020000.tar.gz')
         assert restore_ops.is_running()
 
@@ -25545,5 +25542,4 @@ def test_the_panel_does_not_say_nothing_changed_once_a_record_appears(tmp_path):
             patch.object(restore_ops.backup_ops, '_logs_dir', lambda: tmp_path / 'logs'), \
             patch.object(restore_ops, 'is_running', cut_off_meanwhile):
         status = restore_ops.read_status()
-    assert 'Nothing was changed' not in status['message'], status
-    assert status['message'] == 'A restore was interrupted. Run it again: scripts/restore.sh x.tar.gz --keep-env', status
+    assert status == {'state': 'failed', 'at': ''}, status
