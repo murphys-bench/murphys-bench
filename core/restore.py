@@ -366,10 +366,10 @@ def _prepare(app, opts, work):
 
 def _again(opts, with_env):
     """Step 3: the marker says how to finish the job, with the same backup and the same choices."""
-    args = [opts['archive'], '--with-env' if with_env else '--keep-env']
+    args = [str(APP / 'scripts' / 'restore.sh'), opts['archive'], '--with-env' if with_env else '--keep-env']
     if opts['accept_unreadable']:
         args.append('--accept-unreadable')
-    return f'{APP / "scripts" / "restore.sh"} {shlex.join(args)}'
+    return shlex.join(args)
 
 
 # ── Steps 4 and 5 ─────────────────────────────────────────────────────────────
@@ -424,7 +424,7 @@ def run(argv):
 
     def stop(signum, frame):
         raise Interrupted()
-    work, marked, stopping, replacing, from_update = None, False, False, False, False
+    work, marked, stopping, replacing, from_update, jobs, again = None, False, False, False, False, None, ''
     try:
         opts = _parse(argv)
         if not Path(opts['archive']).is_file():
@@ -439,6 +439,9 @@ def run(argv):
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, stop)
     try:
+        # Read under the lock: an interrupted restore's marker, from before this run. Its data may be half of
+        # each, so whatever happens to this run, the marker stays until one finishes (CodeRabbit on #128).
+        before = interrupted(app)
         _reached('1')
         # 2. Holding the lock, any other such folder is from a run that was cut off.
         for left in app.glob('.restore-*'):
@@ -462,8 +465,8 @@ def run(argv):
         # rename and before the contents reach the disk leaves empty files.
         os.sync()
         # 3. From here, MB does not start until a restore has finished.
-        marked = True
-        _write_file(marker_path(app), _again(opts, with_env) + '\n')
+        marked, again = True, _again(opts, with_env)
+        _write_file(marker_path(app), again + '\n')
         _reached('3')
         # 4 and 5.
         stopping = True
@@ -472,8 +475,9 @@ def run(argv):
         replacing = True
         _replace(app, work)
         os.sync()
-        os.close(jobs)
     except BaseException as exc:
+        if jobs is not None:
+            os.close(jobs)
         if isinstance(exc, _Refused):
             why = str(exc)
         elif isinstance(exc, Interrupted):
@@ -485,8 +489,11 @@ def run(argv):
         else:
             raise
         outcome = 'Nothing was changed.'
-        if replacing:
-            outcome = f"Murphy's Bench will not start until it is run again: {interrupted(app)}"
+        if replacing or before:
+            outcome = (f"Murphy's Bench will not start until it is run again: {again or before}" if replacing else
+                       f"An earlier restore was interrupted, so Murphy's Bench stays stopped until one finishes: {before}")
+            if work is not None and not replacing:
+                shutil.rmtree(work, ignore_errors=True)
         else:
             # Refused before anything live was replaced (a background job still running, say): MB goes on
             # with the data it had. A cut here (power, killed) leaves the marker, and running it again
@@ -509,11 +516,22 @@ def run(argv):
             pass
         return 1
     # 6. The data is the backup's.
+    os.close(jobs)
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, signal.SIG_IGN)
     shutil.rmtree(work, ignore_errors=True)
-    marker_path(app).unlink(missing_ok=True)
-    _sync_folder(marker_path(app).parent)
+    try:
+        marker_path(app).unlink(missing_ok=True)
+        _sync_folder(marker_path(app).parent)
+    except OSError as exc:
+        why = (f'The data is restored from {name}, but the marker {marker_path(app)} could not be removed '
+               f"({exc.strerror or exc}), so Murphy's Bench will not start. Remove it, then start Murphy's Bench.")
+        _say_failed(why)
+        try:
+            tell('failed', why)
+        except OSError:
+            pass
+        return 1
     _reached('6')
     log('starting murphys-bench...')
     code = _wait_for_sign_in(app) if _start_mb() else None

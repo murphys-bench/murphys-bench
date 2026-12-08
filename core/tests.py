@@ -24354,6 +24354,24 @@ def test_a_restore_cut_off_at_any_step_is_finished_by_running_it_again(fast_temp
         _stop_holder(server)
 
 
+def test_a_run_again_that_is_refused_leaves_mb_down_on_what_was_interrupted(fast_template, tmp_path):
+    """CodeRabbit on #128: run again over an interrupted restore and refused before it replaced anything
+    (a job held on), it took the marker away and started MB on half of each."""
+    server = fast_template.copy(tmp_path / 'server')
+    try:
+        assert _cut_run(server, MB_RESTORE_TEST_CUT='5:kill').returncode != 0
+        again = server.marker()
+        refused = _cut_run(server, MB_RESTORE_TEST_CUT='1:share')
+        assert refused.returncode == 1 and 'background job is still running' in refused.stderr, refused.stderr
+        assert 'stays stopped until one finishes' in refused.stderr
+        assert server.marker() == again and server.service()[-1] != 'start' and server.door().returncode != 0
+        assert server.looks() not in ('live', 'restored') and not server.boot()
+        _stop_holder(server)
+        assert _run_it_again(server).returncode == 0 and server.looks() == 'restored' and server.marker() is None
+    finally:
+        _stop_holder(server)
+
+
 def test_an_update_undo_cut_off_is_finished_by_running_it_again(fast_template, tmp_path):
     """update.sh's undo is this same restore, of its snapshot: cut off while it replaces the data, it
     is finished the same way, by running what the marker says."""
