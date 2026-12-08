@@ -373,6 +373,16 @@ def _prepare(app, opts, work):
     return with_env == '1', notes
 
 
+def _not_in_the_way(app, archive):
+    """A backup kept inside what a restore replaces or clears would go with it, and the command that finishes
+    an interrupted restore would name a file that is gone (outside review of #128)."""
+    folders = [app / name for name in REPLACED] + list(app.glob('.restore-*'))
+    for folder in folders:
+        if folder.resolve() in archive.parents:
+            raise _Refused(f'The backup is inside {folder}, which a restore replaces. Move it into '
+                           f'{app / "backups"} and restore it from there.')
+
+
 def _again(opts, with_env):
     """Step 3: the marker says how to finish the job, with the same backup and the same choices."""
     args = [str(APP / 'scripts' / 'restore.sh'), opts['archive'], '--with-env' if with_env else '--keep-env']
@@ -442,6 +452,7 @@ def run(argv):
         if not Path(opts['archive']).is_file():
             raise _Refused(f'no such tarball: {opts["archive"]}')
         opts['archive'] = str(Path(opts['archive']).resolve())
+        _not_in_the_way(app, Path(opts['archive']))
         from_update = _operation_lock(app)
     except _Refused as exc:
         _say_failed(str(exc), 'Nothing was changed.')
@@ -553,6 +564,11 @@ def run(argv):
             pass
         return 1
     _reached('6')
+    # A copy the Restore button downloaded, kept only so that an interrupted restore could be run again
+    # (scripts/run_restore.sh): no longer needed (outside review of #128).
+    archive = Path(opts['archive'])
+    if archive.parent == app / 'backups' and archive.name.startswith('.download-'):
+        archive.unlink(missing_ok=True)
     log('starting murphys-bench...')
     code = _wait_for_sign_in(app) if _start_mb() else None
     if code == '200':

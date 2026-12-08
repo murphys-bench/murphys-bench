@@ -11,6 +11,8 @@ gunicorn is back.
     <div class="alert alert-warning d-flex align-items-center gap-2"><span class="spinner-border spinner-border-sm"></span><span>Restore in progress{% if restore_status.message %}: {{ restore_status.message }}{% endif %}. Murphy's Bench stops and restarts during this, so this page may briefly fail to load. It picks up again on its own.</span></div>
     {% elif restore_status.state == 'succeeded' %}
     <div class="alert d-block alert-success">Restore succeeded{% if restore_status.at %} ({{ restore_status.at|shop_time }}){% endif %}. {% if restore_status.message %}{{ restore_status.message }}.{% endif %}{% if restore_status.note %}<div class="mt-2 fw-medium">{{ restore_status.note }}</div>{% endif %}{% if restore_status.kept %}<div class="mt-2">Check that your data looks right, then delete what was there before: <code>{{ restore_status.kept }}</code></div>{% endif %}</div>
+    {% elif restore_status.state == 'unknown' %}
+    <div class="alert d-block alert-warning">Restore result unknown{% if restore_status.at %} ({{ restore_status.at|shop_time }}){% endif %}. {{ restore_status.message }}</div>
     {% elif restore_status.state == 'failed' %}
     <div class="alert d-block alert-danger">Restore <strong>failed</strong>{% if restore_status.at %} ({{ restore_status.at|shop_time }}){% endif %}. {% if restore_status.message %}{{ restore_status.message }}{% endif %}{% if restore_status.kept %}<div class="mt-2">What was there before is in <code>{{ restore_status.kept }}</code>, so nothing is lost. Putting it back is a command-line step.</div>{% endif %}</div>
     {% endif %}

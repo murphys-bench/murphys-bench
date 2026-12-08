@@ -24459,6 +24459,38 @@ def test_mb_that_was_down_stays_down_when_a_restore_changes_nothing(fast_templat
         _stop_holder(server)
 
 
+def test_a_backup_kept_inside_what_a_restore_replaces_is_refused(fast_template, tmp_path):
+    """Outside review of #128: a backup in media/ went with media/, and the command that finishes an
+    interrupted restore named a file that was gone."""
+    import shutil
+    server = fast_template.copy(tmp_path / 'server')
+    for folder in ('media', 'protected', '.restore-left'):
+        (server.app / folder).mkdir(exist_ok=True)
+        inside = server.app / folder / server.archive.name
+        shutil.copy(server.archive, inside)
+        run = _cut_run(server, str(server.app / 'scripts' / 'restore.sh'), str(inside), MB_RESTORE_TEST_CUT='5:kill')
+        assert run.returncode == 1 and 'which a restore replaces' in run.stderr, run.stdout + run.stderr
+        assert 'Nothing was changed.' in run.stderr and str(server.app / 'backups') in run.stderr
+        assert server.marker() is None and server.looks() == 'live' and server.service() == ['start']
+        inside.unlink()
+
+
+def test_the_panel_does_not_say_nothing_changed_when_a_restore_could_not_write_its_result(fast_template, tmp_path):
+    """Outside review of #128: the Restore button, with the disk full from step 5: the data was replaced and
+    MB started, neither result could be written, and the panel said nothing had changed."""
+    import subprocess
+    from django.template.loader import render_to_string
+    server = fast_template.copy(tmp_path / 'server')
+    (server.app / 'logs' / 'restore-trigger').write_text(json.dumps({'source': 'local', 'archive': server.archive.name}))
+    done = subprocess.run(['bash', str(server.app / 'scripts' / 'run_restore.sh')], cwd=server.app,
+                          env=server.env(MB_RESTORE_TEST_CUT='5:disk'), capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0 and server.looks() == 'restored', done.stdout + done.stderr
+    status = _panel_says(server, False)
+    assert status['state'] == 'unknown' and 'Nothing was changed' not in status['message'], status
+    page = render_to_string('core/partials/restore_status.html', {'restore_status': status})
+    assert 'Restore result unknown' in page and 'Check the restore log' in page
+
+
 def test_an_update_undo_cut_off_is_finished_by_running_it_again(fast_template, tmp_path):
     """update.sh's undo is this same restore, of its snapshot: cut off while it replaces the data, it
     is finished the same way, by running what the marker says."""
@@ -24698,6 +24730,8 @@ def test_a_failed_download_leaves_a_backup_of_the_same_name_alone(server):
     run = subprocess.run(['bash', *shlex.split(again)], cwd=server.app, env=server.env(), capture_output=True, text=True,
                          timeout=180)
     assert run.returncode == 0 and server.marker() is None, run.stderr
+    # And once it has finished, the download goes (outside review of #128).
+    assert not list((server.app / 'backups').glob('.download-*'))
 
 
 @pytest.mark.django_db
@@ -25219,7 +25253,9 @@ def test_a_restore_killed_while_getting_ready_does_not_hold_the_button_shut(tmp_
         (tmp_path / 'restore-status.json').write_text(json.dumps({'state': 'running', 'message': 'downloading'}))
         assert not restore_ops.is_running()
         status = restore_ops.read_status()
-        assert status['state'] == 'failed' and 'Nothing was changed' in status['message']
+        # Not "Nothing was changed": the panel cannot tell that (outside review of #128).
+        assert status['state'] == 'unknown' and 'without recording its result' in status['message'], status
+        assert 'Nothing was changed' not in status['message']
         restore_ops.request_restore('local', 'mb-backup-20261201-020000.tar.gz')
         assert restore_ops.is_running()
 

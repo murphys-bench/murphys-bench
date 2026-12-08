@@ -134,11 +134,11 @@ def read_status() -> dict:
         if restore.marker_path(_base_dir()).exists():
             # It wrote its marker between the reads, and was cut off: not "nothing was changed".
             return read_status()
-        # Cut off while it was still getting ready: had it begun to replace anything, its record would
-        # still be there (above).
+        # It ended without saying how: cut off while it got ready, or a disk too full to write its result
+        # after the data was replaced. Not enough to say which (outside review of #128).
         full = ' The disk has almost no free space left.' if _disk_full() else ''
-        status.update(state='failed', kept='', note='', message='It was stopped before it finished getting ready. '
-                                                                f'Nothing was changed.{full}')
+        status.update(state='unknown', kept='', note='', message='The restore ended without recording its result. '
+                                                                 f'Check the restore log, logs/restore.log.{full}')
     return status
 
 
