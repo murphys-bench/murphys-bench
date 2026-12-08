@@ -72,10 +72,9 @@ mkdir -p logs
 [ -r logs/operation.lock ] || fail "logs/operation.lock cannot be read. NOTHING HAS BEEN CHANGED. It should belong to the user Murphy's Bench runs as."
 exec 7<logs/operation.lock
 flock -n 7 || fail "a restore, an install or another update is running. NOTHING HAS BEEN CHANGED. Try again when it has finished."
-# A restore that was cut off in the middle comes first: what is live may be a mix.
-if [ -e logs/restore-swap.json ]; then
-    "$VENV/python" -m core.restore finish --locked || fail "an earlier restore was cut off in the middle and could not be put right. NOTHING HAS BEEN CHANGED."
-fi
+# A restore that was interrupted comes first: what is live may be a mix (core/restore.py).
+if [ -e logs/restore-in-progress ]; then fail "a restore was interrupted. Run it again: $(cat logs/restore-in-progress). NOTHING HAS BEEN CHANGED."; fi
+
 
 # 0) PRE-FLIGHT: never begin an update we cannot finish OR undo.
 #

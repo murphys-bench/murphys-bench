@@ -6,8 +6,8 @@ Run by scripts/restore.sh with the app's own Python, on a folder of the restore'
 
 It checks the database, checks that the encryption key opens the passwords in it, brings it
 up to the installed version, and writes the two files the backup schedule runs from. What
-it has to say goes in WORK: `why` (the reason it refused), `notes` (one per line, for the
-person restoring) and `safe_parent` (where what is live now can be moved to).
+it has to say goes in WORK: `why` (the reason it refused), and `notes` (one per line, for the
+person restoring).
 """
 import os
 import sqlite3
@@ -147,13 +147,10 @@ elif (NEW / '.env').exists():
     (NEW / '.env').unlink()      # kept only to read the time zone
 
 # ── Where things can be renamed ─────────────────────────────────────────────
-# Everything goes live by rename, which takes no space, no time, and can be undone. That only
-# works within one disk.
+# Everything goes live by rename, which takes no space and no time. That only works within one disk.
 disk = os.lstat(APP).st_dev
 for name in ('protected', 'media'):
     live = APP / name
     if os.path.lexists(live) and os.lstat(live).st_dev != disk:
         refuse(f'{live} is a disk of its own, so a restore cannot put the backup in its place. Unmount it first.')
-backups = APP / 'backups'
-(WORK / 'safe_parent').write_text(str(backups if backups.is_dir() and os.stat(backups).st_dev == disk else APP))
 (WORK / 'notes').write_text(''.join(f'{n}\n' for n in notes))

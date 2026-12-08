@@ -174,9 +174,7 @@ if command -v flock >/dev/null; then
     exec 7<logs/operation.lock
     flock -n 7 || fail "an update or a restore is running. Nothing was changed. Try again when it has finished."
     OPLOCK=1
-    if [ -e logs/restore-swap.json ] && [ -x "$VENV/python" ]; then
-        "$VENV/python" -m core.restore finish --locked || fail "an earlier restore was cut off in the middle and could not be put right"
-    fi
+    if [ -e logs/restore-in-progress ]; then fail "a restore was interrupted. Run it again: $(cat logs/restore-in-progress)"; fi
 fi
 
 # 0) Preflight.
@@ -264,13 +262,8 @@ fi
 log "installing Python dependencies..."
 "$VENV/pip" install --upgrade -q pip || fail "pip self-upgrade failed"
 "$VENV/pip" install -q -r requirements.txt || fail "pip install -r requirements.txt failed"
-# A restore cut off in the middle comes before anything here is made or touched (its folders, .env, the
-# database), now that there is a Python to finish it with: the check at the top needs one that is
-# already there. Only under the lock (CodeRabbit on #128).
-if [ -e logs/restore-swap.json ]; then
-    [ "${OPLOCK:-0}" = 1 ] || fail "an earlier restore was cut off in the middle, and finishing it needs flock (Ubuntu package util-linux)"
-    "$VENV/python" -m core.restore finish --locked || fail "an earlier restore was cut off in the middle and could not be put right"
-fi
+# A restore that was interrupted: nothing here is made or touched until it is run again.
+if [ -e logs/restore-in-progress ]; then fail "a restore was interrupted. Run it again: $(cat logs/restore-in-progress)"; fi
 
 # 4) Runtime directories the app writes to (logs/ is required at startup).
 mkdir -p logs media protected backups

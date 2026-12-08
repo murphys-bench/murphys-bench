@@ -30,7 +30,7 @@ an explicit button that names what was chosen, then the modal confirm.
     </div>
     <div class="alert alert-danger d-block">
         <div class="fw-medium">Restoring replaces everything on this server with the contents of the backup you pick.</div>
-        <div class="mt-1">Any ticket, work order, client, invoice or uploaded file created <strong>after</strong> that backup was taken will be gone. Your current data is copied to <code>backups/pre-restore-&lt;timestamp&gt;/</code> first, but getting it back is a command-line step, not a button, so treat this as one-way.</div>
+        <div class="mt-1">Any ticket, work order, client, invoice or uploaded file created <strong>after</strong> that backup was taken will be gone. Your current data is replaced and not kept, so this is one-way.</div>
         <div class="mt-1">Murphy's Bench stops and restarts, so it will be briefly unreachable.</div>
     </div>
     <form method="post" action="{% url 'core:restore_run' %}" hx-post="{% url 'core:restore_run' %}" hx-target="#restore-status" hx-swap="outerHTML" data-mb-restore-form data-mb-confirm="Restore this backup?">

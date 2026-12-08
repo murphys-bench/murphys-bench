@@ -73,13 +73,6 @@ fi
 
 write_status running "preparing"
 
-# One that was cut off in the middle first, under the lock this holds: anything below that starts MB's
-# code would otherwise wait on this very lock to finish it (CodeRabbit on #128).
-# The panel stays this request's meanwhile: how the earlier one ended goes to logs/restore.log.
-if [ -e "$APP/logs/restore-swap.json" ] && ! WHY="$(MB_RESTORE_PANEL_BUSY=1 "$PY" -m core.restore finish --locked 2>&1 >/dev/null)"; then
-    finish failed "An earlier restore was cut off in the middle and could not be finished (${WHY:-see logs/restore.log}). This restore did not start."
-fi
-
 ARCHIVE="$APP/backups/$NAME"
 
 if [ "$SOURCE" != "local" ]; then
@@ -132,6 +125,6 @@ rm -f "$TRIGGER"
 # say) does the panel still say "running"; core/restore_ops.read_status then says what it can.
 if [ "$rc" -ne 0 ] && [ "$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1])).get('state',''))" "$STATUS" 2>/dev/null)" = running ]; then
     WHY="$(sed -n 's/^RESTORE FAILED: //p' "$OUT" | tail -n 1)"
-    [ -e "$APP/logs/restore-swap.json" ] || finish failed "${WHY:-The restore stopped without saying why. See logs/restore.log.}"
+    [ -e "$APP/logs/restore-in-progress" ] || finish failed "${WHY:-The restore stopped without saying why. See logs/restore.log.}"
 fi
 [ "$rc" -eq 0 ]

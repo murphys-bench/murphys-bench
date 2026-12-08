@@ -41,17 +41,11 @@ def not_during_a_restore():
                 if time.monotonic() >= end:
                     raise CommandError('A restore has been running for 15 minutes. Not starting.') from None
                 time.sleep(0.5)
-        # A restore that was killed outright let go of this lock with its work half done, and
-        # this command may have been waiting for it since before that began.
-        # Looked at with the lock held. Once held_share returns, this process keeps a share of the
-        # lock for good, so no swap can begin while it runs and there is no need to look again.
-        if restore_swap.read(settings.BASE_DIR) is not None:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            try:
-                restore_swap.held_share(settings.BASE_DIR)
-            except restore_swap.SwapError as exc:
-                raise CommandError(f'A restore was cut off in the middle ({exc}). Not starting.') from exc
-            fcntl.flock(fd, fcntl.LOCK_SH)
+        # A restore that was interrupted, possibly while this command waited: looked at with the
+        # lock held, so none can be replacing the data meanwhile.
+        why = restore_swap.refusal(settings.BASE_DIR)
+        if why:
+            raise CommandError(f'{why} Not starting.')
         yield
     finally:
         os.close(fd)
