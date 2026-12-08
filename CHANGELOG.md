@@ -8,7 +8,9 @@ New work accumulates under **Unreleased** as it lands on `main` (each fix its ow
 verified on mb-test). When a batch is ready for production, it's cut as one version tag —
 the Unreleased entries move under that version and prod gets a single update.
 
-## Unreleased
+## v0.20.0 — 2026-12-07
+
+Shop time zone release: dates, Reports and logs follow the shop's own time zone, set in Settings > Company.
 
 ### Added
 
