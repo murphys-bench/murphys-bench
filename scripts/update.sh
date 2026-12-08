@@ -30,9 +30,11 @@ manual_abort() {
     echo "  ⚠ MANUAL RECOVERY NEEDED — the app may be down." >&2
     echo "  Pre-update backup: ${BACKUP_TARBALL:-<none>}" >&2
     echo "  Recover by hand:" >&2
+    # The restore before collectstatic: an interrupted one leaves a marker that stops anything of MB's code
+    # from starting until it is run again (CodeRabbit on #128).
     echo "    cd $APP && git checkout --force $PREV && $VENV/pip install -r requirements.txt \\" >&2
-    echo "      && $VENV/python manage.py collectstatic --noinput \\" >&2
-    echo "      && RESTORE_YES=1 scripts/restore.sh $BACKUP_TARBALL --accept-unreadable" >&2
+    echo "      && RESTORE_YES=1 scripts/restore.sh $BACKUP_TARBALL --keep-env --accept-unreadable \\" >&2
+    echo "      && $VENV/python manage.py collectstatic --noinput" >&2
     exit 2
 }
 
@@ -44,8 +46,8 @@ rollback() {
         echo "  Auto-rollback DISABLED (--no-rollback) — the box may be in a broken state." >&2
         echo "  Pre-update backup: $BACKUP_TARBALL ; previous code: $PREV ($PREV_VER)" >&2
         echo "  Recover: cd $APP && git checkout --force $PREV && $VENV/pip install -r requirements.txt \\" >&2
-        echo "    && $VENV/python manage.py collectstatic --noinput \\" >&2
-        echo "    && RESTORE_YES=1 scripts/restore.sh $BACKUP_TARBALL --accept-unreadable" >&2
+        echo "    && RESTORE_YES=1 scripts/restore.sh $BACKUP_TARBALL --keep-env --accept-unreadable \\" >&2
+        echo "    && $VENV/python manage.py collectstatic --noinput" >&2
         exit 1
     fi
     log "UPDATE FAILED ($why) — AUTO-ROLLING BACK to $PREV ($PREV_VER)..."

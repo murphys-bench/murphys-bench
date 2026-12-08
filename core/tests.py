@@ -24311,6 +24311,8 @@ def test_a_restore_cut_off_at_any_step_is_finished_by_running_it_again(fast_temp
     not start while it is there; at 6, the data is restored. Each way: the power goes, it is killed
     outright, the disk is full from that step on, or a program holds on to its share of the maintenance
     lock. Then the server starts again, and running the same restore again finishes the job."""
+    import shlex
+    import time
     from core import restore
     assert step in restore.STEPS
     server = fast_template.copy(tmp_path / 'server')
@@ -24319,9 +24321,19 @@ def test_a_restore_cut_off_at_any_step_is_finished_by_running_it_again(fast_temp
         said = first.stdout + first.stderr
         n = int(step)
         interrupted = how in ('power', 'kill') and 3 <= n <= 5
+        if how in ('power', 'kill'):
+            assert first.returncode != 0, said
+        if how == 'share':
+            # The holder took its share: at 4 and 5 only once the restore let go of the lock.
+            ready = server.app / 'logs' / 'test-share.ready'
+            until = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < until:
+                time.sleep(0.05)
+            assert ready.exists(), 'the program never took its share'
         if interrupted:
             # Gone outright: the marker stays, and says how to finish.
-            assert server.marker() == (f'{server.app / "scripts" / "restore.sh"} {server.archive} --keep-env'), said
+            assert shlex.split(server.marker()) == [str(server.app / 'scripts' / 'restore.sh'), str(server.archive),
+                                                    '--keep-env'], said
             looks = server.looks()
             assert looks == 'live' if n < 5 else looks not in ('live', 'restored'), looks     # at 5, half of each
             door = server.door()
@@ -24331,6 +24343,10 @@ def test_a_restore_cut_off_at_any_step_is_finished_by_running_it_again(fast_temp
             assert server.marker() is None, said
             if how in ('power', 'kill'):
                 assert server.looks() == ('restored' if n == 6 else 'live')
+                if n == 6:
+                    # Restored, MB not started: the panel says that starting it is all that is left.
+                    message = _status(server)['message']
+                    assert 'The data is restored from' in message and 'systemctl start murphys-bench' in message
             elif how == 'disk':
                 # Nothing is written after the marker that a full disk can stop: renames take no room.
                 ok = n >= 3
@@ -24363,11 +24379,45 @@ def test_a_run_again_that_is_refused_leaves_mb_down_on_what_was_interrupted(fast
         again = server.marker()
         refused = _cut_run(server, MB_RESTORE_TEST_CUT='1:share')
         assert refused.returncode == 1 and 'background job is still running' in refused.stderr, refused.stderr
-        assert 'stays stopped until one finishes' in refused.stderr
+        assert 'cannot start again until a restore finishes' in refused.stderr
         assert server.marker() == again and server.service()[-1] != 'start' and server.door().returncode != 0
         assert server.looks() not in ('live', 'restored') and not server.boot()
         _stop_holder(server)
         assert _run_it_again(server).returncode == 0 and server.looks() == 'restored' and server.marker() is None
+    finally:
+        _stop_holder(server)
+
+
+def test_a_restore_told_to_stop_while_it_waits_lets_go_before_mb_starts(fast_template, tmp_path):
+    """CodeRabbit on #128: told to stop while it waited for a job, it started MB again with the maintenance
+    lock still its own, so MB could not get in."""
+    import signal
+    import subprocess
+    server = fast_template.copy(tmp_path / 'server')
+    run = subprocess.Popen(['bash', str(server.app / 'scripts' / 'restore.sh'), str(server.archive)], cwd=server.app,
+                           env=server.env(RESTORE_JOB_WAIT='120', MB_RESTORE_TEST_CUT='1:share'),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        assert _line_within(run.stdout, 'waiting for a background job', 120)
+        run.send_signal(signal.SIGTERM)
+        run.communicate(timeout=60)
+        assert run.returncode == 1 and 'It was told to stop. Nothing was changed.' in _status(server)['message']
+        assert server.service() == ['start', 'stop', 'start'], 'MB got in: the lock was let go first'
+        assert server.marker() is None and server.looks() == 'live'
+    finally:
+        if run.poll() is None:
+            run.kill()
+        _stop_holder(server)
+
+
+def test_mb_that_was_down_stays_down_when_a_restore_changes_nothing(fast_template, tmp_path):
+    """CodeRabbit on #128: refused before it replaced anything, it started an MB that had been stopped on purpose."""
+    server = fast_template.copy(tmp_path / 'server')
+    (server.folder / 'service').write_text('start\nstop\n')
+    try:
+        refused = _cut_run(server, MB_RESTORE_TEST_CUT='1:share')
+        assert refused.returncode == 1 and 'Nothing was changed.' in refused.stderr, refused.stderr
+        assert server.service()[-1] == 'stop' and server.marker() is None and server.looks() == 'live'
     finally:
         _stop_holder(server)
 
@@ -24388,6 +24438,7 @@ def test_nothing_of_mb_starts_while_a_restore_is_interrupted(fast_template, tmp_
     """Decision A (Mike, Dec 7): MB, its background jobs, the backup, an update and the installer all
     refuse while the marker is there, and say what to run."""
     import subprocess
+    import shutil
     server = fast_template.copy(tmp_path / 'server')
     assert _cut_run(server, MB_RESTORE_TEST_CUT='4:kill').returncode != 0
     again = server.marker()
@@ -24398,8 +24449,12 @@ def test_nothing_of_mb_starts_while_a_restore_is_interrupted(fast_template, tmp_
         done = subprocess.run(command, cwd=server.app, env=server.env(), capture_output=True, text=True, timeout=180)
         assert done.returncode != 0 and again in done.stdout + done.stderr, (name, done.stdout + done.stderr)
     assert 'NOTHING HAS BEEN CHANGED' in done.stderr
-    src = (_repo_root() / 'scripts' / 'install.sh').read_text()
-    assert src.count('if [ -e logs/restore-in-progress ]; then fail') == 2
+    # The installer, before it sets anything up (CodeRabbit on #128): its first failure is this one.
+    shutil.copytree(_repo_root() / 'deploy', server.app / 'deploy')
+    done = subprocess.run(['bash', 'scripts/install.sh'], cwd=server.app, env=server.env(), capture_output=True,
+                          text=True, timeout=180)
+    assert done.returncode != 0 and done.stderr.startswith('INSTALL FAILED: a restore was interrupted'), done.stderr
+    assert again in done.stderr
     assert server.looks() == 'live' and server.marker() == again
 
 
@@ -24506,6 +24561,11 @@ def test_an_update_holds_the_lock_through_its_rollback():
     assert src.index('flock -n 7') < src.index('snapshotting before update')
     assert 'exec 7<&-' not in src and 'flock -u 7' not in src
     assert 'MB_OPERATION_FD=7 MB_OPERATION_BY=update RESTORE_YES=1 "$APP/scripts/restore.sh" "$BACKUP_TARBALL" --keep-env --accept-unreadable' in src
+    # The recovery printed by hand runs the restore before anything that imports MB's settings: an interrupted
+    # restore's marker stops those from starting (CodeRabbit on #128).
+    for told in re.findall(r'echo "[^\n]*git checkout --force \$PREV[\s\S]*?>&2\n[^\n]*>&2\n[^\n]*>&2', src):
+        assert told.index('scripts/restore.sh') < told.index('collectstatic'), told
+    assert len(re.findall(r'git checkout --force \$PREV && \$VENV/pip', src)) == 2
 
 
 def test_a_restore_stops_when_another_program_has_the_database_open(server):
@@ -24561,13 +24621,13 @@ def test_a_failed_download_leaves_a_backup_of_the_same_name_alone(server):
     rclone = server.app / 'bin' / 'rclone'
     before = server.archive.read_bytes()
 
-    def press(how):
+    def press(how, **env):
         rclone.write_text(f'#!/bin/bash\n{how}\n')
         rclone.chmod(0o755)
         (server.app / 'logs' / 'restore-trigger').write_text(
             json.dumps({'source': 'offsite', 'archive': server.archive.name}))
         subprocess.run(['bash', str(server.app / 'scripts' / 'run_restore.sh')], cwd=server.app,
-                       env=server.env(), capture_output=True, text=True, timeout=180)
+                       env=server.env(**env), capture_output=True, text=True, timeout=180)
         return json.loads((server.app / 'logs' / 'restore-status.json').read_text())
     status = press('printf "half a file" > "${@: -1}"; exit 1')
     assert status['state'] == 'failed' and 'could not download' in status['message'], status
@@ -24590,6 +24650,17 @@ def test_a_failed_download_leaves_a_backup_of_the_same_name_alone(server):
     assert server.looks() == 'restored'
     assert server.archive.read_bytes() == before
     assert not list((server.app / 'backups').glob('.download-*'))
+    from pathlib import Path
+    # Cut off while it replaces the data: the download the marker names is kept, and running it again works
+    # (CodeRabbit on #128).
+    assert server.python('manage.py', 'shell', '-c', 'from core.models import SiteSettings; s = SiteSettings.get(); '
+                         's.backup_offsite_enabled = True; s.backup_s3_bucket = "b"; s.save()').returncode == 0
+    press(f'cp {shlex.quote(str(remote))} "${{@: -1}}"', MB_RESTORE_TEST_CUT='5:kill')
+    again = server.marker()
+    assert again and '.download-' in again and Path(shlex.split(again)[1]).is_file(), again
+    run = subprocess.run(['bash', *shlex.split(again)], cwd=server.app, env=server.env(), capture_output=True, text=True,
+                         timeout=180)
+    assert run.returncode == 0 and server.marker() is None, run.stderr
 
 
 @pytest.mark.django_db
@@ -25314,7 +25385,9 @@ def test_the_sign_in_check_asks_the_app_directly_only_past_a_redirect(tmp_path, 
         where = 'web' if 'http://127.0.0.1/account/login/' in args else 'app'
         asked.append(where)
         said = web if where == 'web' else app
-        return subprocess.CompletedProcess(args, 18 if said.endswith('!') else 0, stdout=said.rstrip('!'), stderr='')
+        # As curl ends: 18 for a page cut off on its way, 7 for no connection at all (CodeRabbit on #128).
+        code = 18 if said.endswith('!') else 7 if said == '000' else 0
+        return subprocess.CompletedProcess(args, code, stdout=said.rstrip('!'), stderr='')
     monkeypatch.setattr(restore.subprocess, 'run', run)
     assert restore.sign_in_page(tmp_path) == says
     assert asked == (['web', 'app'] if web in ('301', '000') else ['web'])

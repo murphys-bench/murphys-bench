@@ -167,6 +167,16 @@ if [ ! -f manage.py ]; then
     scripts/install.sh"
 fi
 
+# A restore that was interrupted: nothing here is made or touched until it is run again. Looked for before any
+# setup, with or without flock, and again under the lock (CodeRabbit on #128).
+interrupted_restore() {
+    [ -e logs/restore-in-progress ] || return 0
+    local first=""
+    [ -x venv/bin/python ] || first=" (its Python is missing: first run python3 -m venv venv && venv/bin/pip install -r requirements.txt)"
+    fail "a restore was interrupted. Run it again${first}: $(cat logs/restore-in-progress)"
+}
+interrupted_restore
+
 # One install, update or restore at a time: re-running this on a live shop migrates its database.
 if command -v flock >/dev/null; then
     mkdir -p logs
@@ -174,7 +184,7 @@ if command -v flock >/dev/null; then
     exec 7<logs/operation.lock
     flock -n 7 || fail "an update or a restore is running. Nothing was changed. Try again when it has finished."
     OPLOCK=1
-    if [ -e logs/restore-in-progress ]; then fail "a restore was interrupted. Run it again: $(cat logs/restore-in-progress)"; fi
+    interrupted_restore
 fi
 
 # 0) Preflight.
@@ -263,7 +273,7 @@ log "installing Python dependencies..."
 "$VENV/pip" install --upgrade -q pip || fail "pip self-upgrade failed"
 "$VENV/pip" install -q -r requirements.txt || fail "pip install -r requirements.txt failed"
 # A restore that was interrupted: nothing here is made or touched until it is run again.
-if [ -e logs/restore-in-progress ]; then fail "a restore was interrupted. Run it again: $(cat logs/restore-in-progress)"; fi
+interrupted_restore
 
 # 4) Runtime directories the app writes to (logs/ is required at startup).
 mkdir -p logs media protected backups

@@ -120,6 +120,13 @@ def _service(verb):
         return False
 
 
+def _is_active():
+    try:
+        return subprocess.run(['systemctl', 'is-active', '--quiet', 'murphys-bench'], timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _start_mb():
     """systemd turns down a sixth start within 10 seconds, whoever asked for them, so ask twice."""
     if _service('start'):
@@ -382,19 +389,22 @@ def _stop_and_wait(app):
     if not _service('stop'):
         raise RestoreError("Murphy's Bench could not be stopped.")
     fd = _open_lock(app, 'maintenance.lock')
-    if not _take(fd, 0):
-        log('waiting for a background job to finish...')
-        if not _take(fd, float(os.environ.get('RESTORE_JOB_WAIT', 300))):
-            os.close(fd)
-            raise RestoreError('A backup or another background job is still running after 5 minutes.')
-    holders = []
-    for _ in range(6):
-        holders = _holders(app)
-        if not holders:
-            return fd
-        time.sleep(1)
-    os.close(fd)
-    raise RestoreError(f'Another program has the database open (process {" ".join(holders)}). Close it.')
+    try:
+        if not _take(fd, 0):
+            log('waiting for a background job to finish...')
+            if not _take(fd, float(os.environ.get('RESTORE_JOB_WAIT', 300))):
+                raise RestoreError('A backup or another background job is still running after 5 minutes.')
+        holders = []
+        for _ in range(6):
+            holders = _holders(app)
+            if not holders:
+                return fd
+            time.sleep(1)
+        raise RestoreError(f'Another program has the database open (process {" ".join(holders)}). Close it.')
+    except BaseException:
+        # Let go, whatever ended it (told to stop included), before MB is started again (CodeRabbit on #128).
+        os.close(fd)
+        raise
 
 
 def _replace(app, work):
@@ -469,7 +479,7 @@ def run(argv):
         _write_file(marker_path(app), again + '\n')
         _reached('3')
         # 4 and 5.
-        stopping = True
+        stopping = _is_active()        # MB that was down before is left down if nothing is replaced
         jobs = _stop_and_wait(app)
         _reached('4')
         replacing = True
@@ -491,7 +501,8 @@ def run(argv):
         outcome = 'Nothing was changed.'
         if replacing or before:
             outcome = (f"Murphy's Bench will not start until it is run again: {again or before}" if replacing else
-                       f"An earlier restore was interrupted, so Murphy's Bench stays stopped until one finishes: {before}")
+                       "An earlier restore was interrupted, so Murphy's Bench cannot start again until a restore "
+                       f'finishes: {before}')
             if work is not None and not replacing:
                 shutil.rmtree(work, ignore_errors=True)
         else:
@@ -520,6 +531,13 @@ def run(argv):
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, signal.SIG_IGN)
     shutil.rmtree(work, ignore_errors=True)
+    # Said before the marker goes: cut off from here, the data is restored and starting MB is all that is
+    # left, and the panel says so (plan section 0, step 6; CodeRabbit on #128).
+    try:
+        tell('failed', f"The data is restored from {name}, but Murphy's Bench may not have been started: "
+                       f'run sudo {SYSTEMCTL} start murphys-bench.')
+    except OSError:
+        pass
     try:
         marker_path(app).unlink(missing_ok=True)
         _sync_folder(marker_path(app).parent)

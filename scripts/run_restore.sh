@@ -55,7 +55,8 @@ exec 7<logs/operation.lock
 flock -n 7 || finish failed "An update, an install or another restore is running. Try again when it has finished. Nothing was changed."
 # Taken, so that a server that goes down during this does not start it over by itself when it is back.
 REQUEST="$(mktemp)"
-trap 'rm -f "$REQUEST" "${OUT:-}" "${DOWNLOAD:-}"' EXIT
+# A download is kept while an interrupted restore's marker names it: running that again needs it (CodeRabbit on #128).
+trap 'rm -f "$REQUEST" "${OUT:-}"; [ -e "$APP/logs/restore-in-progress" ] || rm -f "${DOWNLOAD:-}"' EXIT
 mv "$TRIGGER" "$REQUEST"
 
 SOURCE="$("$PY" -c "import json,sys;print(json.load(open(sys.argv[1])).get('source',''))" "$REQUEST" 2>/dev/null || true)"
