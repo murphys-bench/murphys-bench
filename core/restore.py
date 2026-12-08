@@ -120,11 +120,13 @@ def _service(verb):
         return False
 
 
-def _is_active():
+def _was_running():
+    """Whether MB is running, before a restore stops it. When systemd cannot say, it is taken as running:
+    started again after a refusal is better than left down by mistake (CodeRabbit on #128)."""
     try:
-        return subprocess.run(['systemctl', 'is-active', '--quiet', 'murphys-bench'], timeout=20).returncode == 0
+        return subprocess.run(['systemctl', 'is-active', '--quiet', 'murphys-bench'], timeout=20).returncode != 3
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return True
 
 
 def _start_mb():
@@ -479,7 +481,7 @@ def run(argv):
         _write_file(marker_path(app), again + '\n')
         _reached('3')
         # 4 and 5.
-        stopping = _is_active()        # MB that was down before is left down if nothing is replaced
+        stopping = _was_running()        # MB that was down before is left down if nothing is replaced
         jobs = _stop_and_wait(app)
         _reached('4')
         replacing = True
@@ -535,7 +537,7 @@ def run(argv):
     # left, and the panel says so (plan section 0, step 6; CodeRabbit on #128).
     try:
         tell('failed', f"The data is restored from {name}, but Murphy's Bench may not have been started: "
-                       f'run sudo {SYSTEMCTL} start murphys-bench.')
+                       f'run sudo {SYSTEMCTL} start murphys-bench. If it says a restore was interrupted, run {again}')
     except OSError:
         pass
     try:

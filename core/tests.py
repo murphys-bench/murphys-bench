@@ -24076,7 +24076,7 @@ class _PretendServer:
         # Running while the last thing asked of it was a start that went through (not one locked out).
         (self.stubs / 'systemctl').write_text(
             '#!/bin/bash\nup=no; [ "$(tail -n 1 "$MB_TEST/service")" = start ] && up=yes\n'
-            'if [ "$1" = is-active ]; then [ $up = yes ]; exit; fi\n'
+            'if [ "$1" = is-active ]; then [ $up = yes ] && exit 0; exit 3; fi\n'     # 3: inactive, as systemd says it
             'if [ "$1" = show ]; then [ $up = yes ] && printf "ActiveState=active\\nInvocationID=run-$(grep -c . "$MB_TEST/service")\\n" '
             '|| printf "ActiveState=inactive\\nInvocationID=\\n"; fi\nexit 0\n')
         # The sign-in page: there while the service runs, unless a test says what else to answer.
@@ -24347,6 +24347,7 @@ def test_a_restore_cut_off_at_any_step_is_finished_by_running_it_again(fast_temp
                     # Restored, MB not started: the panel says that starting it is all that is left.
                     message = _status(server)['message']
                     assert 'The data is restored from' in message and 'systemctl start murphys-bench' in message
+                    assert f'If it says a restore was interrupted, run {shlex.join([str(server.app / "scripts" / "restore.sh"), str(server.archive), "--keep-env"])}' in message
             elif how == 'disk':
                 # Nothing is written after the marker that a full disk can stop: renames take no room.
                 ok = n >= 3
@@ -24430,6 +24431,20 @@ def test_told_to_stop_while_another_program_has_the_database_open_lets_go_of_the
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)        # MB, starting, gets its share
     finally:
         os.close(fd)
+
+
+@pytest.mark.parametrize('answer, running', [(0, True), (3, False), (1, True), ('error', True)])
+def test_mb_is_taken_as_running_unless_systemd_says_it_is_down(monkeypatch, answer, running):
+    """CodeRabbit on #128: a probe that failed was read as "down", and MB was then left down after a refusal."""
+    import subprocess
+    from core import restore
+
+    def ask(args, **kwargs):
+        if answer == 'error':
+            raise subprocess.TimeoutExpired(args, 20)
+        return subprocess.CompletedProcess(args, answer)
+    monkeypatch.setattr(restore.subprocess, 'run', ask)
+    assert restore._was_running() is running
 
 
 def test_mb_that_was_down_stays_down_when_a_restore_changes_nothing(fast_template, tmp_path):
