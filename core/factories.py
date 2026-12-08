@@ -166,7 +166,7 @@ class ContractFactory(factory.django.DjangoModelFactory):
     status = 'active'
     billing_cadence = 'monthly'
     billing_day = 1
-    start_date = factory.LazyFunction(lambda: timezone.now().date().replace(day=1))
+    start_date = factory.LazyFunction(lambda: timezone.localdate().replace(day=1))
     auto_renew = True
 
 

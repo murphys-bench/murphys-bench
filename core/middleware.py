@@ -33,6 +33,22 @@ def mfa_setup_is_mandatory(user):
     return not bool(list(devices_for_user(user)))
 
 
+class ShopTimeZoneMiddleware:
+    """Run every request on the shop's clock (Settings > Company).
+
+    Outermost of MB's own middleware so that everything after it, error pages
+    included, agrees on what day it is.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        from .shop_time import on_shop_time
+        with on_shop_time():
+            return self.get_response(request)
+
+
 class MFAEnforcementMiddleware:
     def __init__(self, get_response):
         self.get_response = get_response

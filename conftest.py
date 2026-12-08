@@ -3,6 +3,7 @@ import atexit
 import os
 import shutil
 import tempfile
+import time
 
 import pytest
 
@@ -70,3 +71,17 @@ def _plain_static_storage(settings):
         **settings.STORAGES,
         'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
     }
+
+
+@pytest.fixture(autouse=True)
+def _process_clock():
+    """core.shop_time.on_shop_time moves the whole process to the shop's zone and leaves it
+    there. Put it back, so one test's shop in Tokyo doesn't set the clock for the next."""
+    before = os.environ.get('TZ')
+    yield
+    if os.environ.get('TZ') != before:
+        if before is None:
+            os.environ.pop('TZ', None)
+        else:
+            os.environ['TZ'] = before
+        time.tzset()

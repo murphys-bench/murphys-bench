@@ -12,8 +12,9 @@ Usage:
 import getpass
 import os
 
-from django.core.management.base import BaseCommand, CommandError
+from django.core.management.base import CommandError
 
+from core.management.base import ShopTimeCommand
 from core.models import User, reset_user_mfa
 
 
@@ -31,7 +32,7 @@ def _shell_identity():
     return ', '.join(parts)
 
 
-class Command(BaseCommand):
+class Command(ShopTimeCommand):
     help = "Clear (reset) a user's two-factor devices for lost-device recovery."
 
     def add_arguments(self, parser):

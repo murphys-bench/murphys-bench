@@ -35,10 +35,11 @@ Usage:
     python manage.py seed_demo_data --force        # override the guards
 """
 from django.conf import settings
-from django.core.management.base import BaseCommand, CommandError
+from django.core.management.base import CommandError
 from django.db import transaction
 from django.utils import timezone
 
+from core.management.base import ShopTimeCommand
 from core import factories, operational_data
 from core.models import Invoice, LineItem, SiteSettings, Ticket, WorkOrder
 
@@ -53,7 +54,7 @@ from core.models import Invoice, LineItem, SiteSettings, Ticket, WorkOrder
 EXIT_DECLINED = 3
 
 
-class Command(BaseCommand):
+class Command(ShopTimeCommand):
     help = 'Create obviously-fake demo data for a test or evaluation install.'
 
     def add_arguments(self, parser):
@@ -109,7 +110,7 @@ class Command(BaseCommand):
         if site.install_initialized_at:
             self._decline(
                 'this install was initialised on '
-                f'{site.install_initialized_at:%Y-%m-%d}, so it is not a fresh box'
+                f'{timezone.localtime(site.install_initialized_at):%Y-%m-%d}, so it is not a fresh box'
             )
 
         # The fallback that covers every install predating the marker, and any box

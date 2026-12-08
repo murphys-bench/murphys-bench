@@ -98,6 +98,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'core.middleware.ShopTimeZoneMiddleware',
     'core.middleware.ContentSecurityPolicyMiddleware',
     'core.middleware.NegativePriceMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
@@ -169,6 +170,8 @@ AUTH_USER_MODEL = 'core.User'
 # Internationalization
 LANGUAGE_CODE = 'en-us'
 
+# Only where a shop STARTS. The zone in use is in the database, set in Settings > Company
+# (core/shop_time.py).
 TIME_ZONE = config('TIMEZONE', default='America/Los_Angeles')
 
 USE_I18N = True

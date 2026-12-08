@@ -27,7 +27,10 @@ from datetime import datetime
 
 from django.apps import apps
 from django.conf import settings
-from django.core.management.base import BaseCommand, CommandError
+from django.core.management.base import CommandError
+from django.utils import timezone
+
+from core.management.base import ShopTimeCommand
 
 REDACTED = '***REDACTED***'
 
@@ -43,7 +46,7 @@ def _is_secret_field(field):
     return type(field).__name__.startswith('Encrypted')
 
 
-class Command(BaseCommand):
+class Command(ShopTimeCommand):
     help = ('Export all data to portable CSVs + a media bundle (tar.gz). '
             'Encrypted secrets are redacted unless --include-secrets is given.')
 
@@ -67,8 +70,10 @@ class Command(BaseCommand):
         out_dir = opts['output'] or os.path.join(base_dir, 'backups')
         os.makedirs(out_dir, exist_ok=True)
 
-        ts = datetime.now().strftime('%Y%m%d-%H%M%S')
+        # With the offset from UTC: on the night the clocks go back, 1:30 AM happens twice.
+        ts = timezone.localtime().strftime('%Y%m%d-%H%M%S%z')
         archive = os.path.join(out_dir, f'mb-export-{ts}.tar.gz')
+        ours = False                             # whether the file at `archive` is this run's
 
         stage = tempfile.mkdtemp(prefix='mb-export-', dir=out_dir)
         try:
@@ -107,7 +112,10 @@ class Command(BaseCommand):
                                 val = getattr(obj, f.attname, '')
                                 out.append(REDACTED if val else '')
                             else:
-                                out.append(f.value_from_object(obj))
+                                val = f.value_from_object(obj)
+                                if isinstance(val, datetime):
+                                    val = timezone.localtime(val)
+                                out.append(val)
                         writer.writerow(out)
                         rows += 1
                 total_rows += rows
@@ -126,7 +134,9 @@ class Command(BaseCommand):
             self._write_readme(stage, ts, exported, total_rows,
                                opts['include_secrets'], media_note)
 
-            with tarfile.open(archive, 'w:gz') as tar:
+            # 'x': an export that is already there is somebody's, whatever it is called.
+            with tarfile.open(archive, 'x:gz') as tar:
+                ours = True
                 tar.add(stage, arcname=f'mb-export-{ts}')
 
             # Verify the archive is readable before declaring success.
@@ -135,8 +145,10 @@ class Command(BaseCommand):
                     raise CommandError('export archive verified empty')
         except Exception as exc:
             shutil.rmtree(stage, ignore_errors=True)
-            if os.path.exists(archive):
+            if ours and os.path.exists(archive):
                 os.remove(archive)
+            if isinstance(exc, FileExistsError) and not ours:
+                raise CommandError(f'{archive} is already there, and was left as it is. Run the export again.')
             raise CommandError(f'export failed: {exc}')
         else:
             shutil.rmtree(stage, ignore_errors=True)
@@ -169,7 +181,8 @@ class Command(BaseCommand):
             '',
             'CSV notes:',
             '  - Foreign keys are exported as the related row id (column ends in _id).',
-            '  - Timestamps are in the server timezone.',
+            f'  - Dates and times are the shop\'s own ({timezone.get_current_timezone_name()}). Times end',
+            '    with the hours from UTC, such as -08:00, so another system can read them exactly.',
             '',
             'Row counts:',
         ]

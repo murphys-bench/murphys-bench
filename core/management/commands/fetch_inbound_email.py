@@ -48,7 +48,6 @@ from html.parser import HTMLParser
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.base import ContentFile
-from django.core.management.base import BaseCommand
 from django.utils import timezone
 from django.db import IntegrityError, transaction
 from django.db.models import F
@@ -66,6 +65,7 @@ _T2_RELAY_ADDRESSES = {'email-connector@tier2tickets.com'}
 # First "From:" line inside a forwarded body (T2 wraps the original sender).
 _FORWARDED_FROM_RE = re.compile(r'^\s*From:\s*(.+)$', re.IGNORECASE | re.MULTILINE)
 
+from core.management.base import ShopTimeCommand
 from core.models import (
     Attachment, BlockedSender, Client, Contact, InboundEmailLog,
     InboundStuckDownload, SiteSettings, Ticket, TicketLink, TicketReply,
@@ -909,7 +909,7 @@ class _StuckDownloads:
             row.save(update_fields=['alerted'])
 
 
-class Command(BaseCommand):
+class Command(ShopTimeCommand):
     help = 'Fetch and process inbound email from IMAP or POP3 mailbox.'
 
     def add_arguments(self, parser):
@@ -935,7 +935,7 @@ class Command(BaseCommand):
 
         if verbosity >= 1:
             self.stdout.write(
-                f'[{timezone.now():%Y-%m-%d %H:%M}] Fetching from {site.inbound_protocol.upper()} '
+                f'[{timezone.localtime():%Y-%m-%d %H:%M}] Fetching from {site.inbound_protocol.upper()} '
                 f'{site.inbound_host} as {site.inbound_username}'
                 + (' [DRY RUN]' if dry_run else '')
             )

@@ -8,6 +8,25 @@ New work accumulates under **Unreleased** as it lands on `main` (each fix its ow
 verified on mb-test). When a batch is ready for production, it's cut as one version tag —
 the Unreleased entries move under that version and prod gets a single update.
 
+## Unreleased
+
+### Added
+
+- Time zone setting in Settings > Company. An existing shop keeps the zone it has.
+- The installer asks for the shop's time zone and sets the server's clock to it. It used to write Pacific for everyone.
+- Settings warns when the server's clock is not on the shop's time, with the command that fixes it.
+
+### Fixed
+
+- Paid dates, invoiced dates, Reports, exports, mileage and days open use the shop's own day. From late afternoon Pacific they were already on tomorrow, so an evening payment could count in the wrong month.
+- A record's History, MB's log, the data export, the last backup, update and restore times, and the backup and update logs in Settings show the shop's time.
+- The admin change log and the credential and MFA records show the shop's time.
+- Two data exports made an hour apart on the night the clocks go back no longer share a name, and an export never replaces another.
+- The restore list reads backup times by the server's clock, so they are right when it differs from the shop's time zone.
+- A sale in the last second of the day counts in Reports. It was on no day at all.
+- Reports accepts an end date of 9999-12-31.
+- Saving one Settings card no longer undoes a change someone else saved on another at the same moment.
+
 ## v0.19.0 — 2026-11-08
 
 Inbound email release: an email that fails to become a ticket is kept, retried, and handed to a person instead of being lost.
