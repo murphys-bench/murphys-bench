@@ -24410,6 +24410,28 @@ def test_a_restore_told_to_stop_while_it_waits_lets_go_before_mb_starts(fast_tem
         _stop_holder(server)
 
 
+def test_told_to_stop_while_another_program_has_the_database_open_lets_go_of_the_lock(tmp_path, monkeypatch):
+    """CodeRabbit on #128: the lock is held by then, and was kept, so MB, started again, could not get in.
+    (Which programs have the database open is read from /proc, so it is played here.)"""
+    import fcntl
+    import os
+    from core import restore
+    (tmp_path / 'logs').mkdir()
+    monkeypatch.setattr(restore, '_service', lambda verb: True)
+    monkeypatch.setattr(restore, '_holders', lambda app: ['4242'])
+
+    def told_to_stop(seconds):
+        raise restore.Interrupted()
+    monkeypatch.setattr(restore.time, 'sleep', told_to_stop)
+    with pytest.raises(restore.Interrupted):
+        restore._stop_and_wait(tmp_path)
+    fd = os.open(tmp_path / 'logs' / 'maintenance.lock', os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)        # MB, starting, gets its share
+    finally:
+        os.close(fd)
+
+
 def test_mb_that_was_down_stays_down_when_a_restore_changes_nothing(fast_template, tmp_path):
     """CodeRabbit on #128: refused before it replaced anything, it started an MB that had been stopped on purpose."""
     server = fast_template.copy(tmp_path / 'server')
