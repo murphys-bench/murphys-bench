@@ -24475,6 +24475,23 @@ def test_a_backup_kept_inside_what_a_restore_replaces_is_refused(fast_template, 
         inside.unlink()
 
 
+def test_a_download_that_cannot_be_removed_does_not_keep_mb_down(fast_template, tmp_path):
+    """CodeRabbit CLI on #128: removing the Restore button's downloaded copy failed, and MB was never started."""
+    import os
+    import shutil
+    if os.geteuid() == 0:
+        pytest.skip('root can delete from a read-only folder')
+    server = fast_template.copy(tmp_path / 'server')
+    shutil.copy(server.archive, server.app / 'backups' / '.download-x')
+    (server.app / 'backups').chmod(0o555)                                # a folder it cannot delete from
+    try:
+        run = _cut_run(server, str(server.app / 'scripts' / 'restore.sh'), str(server.app / 'backups' / '.download-x'))
+    finally:
+        (server.app / 'backups').chmod(0o755)
+    assert run.returncode == 0 and server.looks() == 'restored' and server.service()[-1] == 'start', run.stderr
+    assert 'could not be removed' in run.stdout
+
+
 def test_the_panel_does_not_say_nothing_changed_when_a_restore_could_not_write_its_result(fast_template, tmp_path):
     """Outside review of #128: the Restore button, with the disk full from step 5: the data was replaced and
     MB started, neither result could be written, and the panel said nothing had changed."""

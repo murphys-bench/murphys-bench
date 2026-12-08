@@ -568,7 +568,10 @@ def run(argv):
     # (scripts/run_restore.sh): no longer needed (outside review of #128).
     archive = Path(opts['archive'])
     if archive.parent == app / 'backups' and archive.name.startswith('.download-'):
-        archive.unlink(missing_ok=True)
+        try:
+            archive.unlink(missing_ok=True)
+        except OSError as exc:              # never in the way of starting MB (CodeRabbit CLI)
+            log(f'the downloaded copy {archive} could not be removed ({exc.strerror or exc}); delete it by hand')
     log('starting murphys-bench...')
     code = _wait_for_sign_in(app) if _start_mb() else None
     if code == '200':
