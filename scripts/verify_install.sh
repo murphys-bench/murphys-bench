@@ -331,10 +331,12 @@ head_ "Rollback can actually run with no terminal"
 if [ "${SKIP_ROLLBACK_DRILL:-0}" = 1 ]; then
     echo "  SKIP  rollback drill disabled by SKIP_ROLLBACK_DRILL=1"
 else
-    drill_tarball="$APP/backups/verify-rollback-drill.tar.gz"
-    rm -f "$drill_tarball"
-    if "$APP/scripts/mb_backup.sh" --staging-only "$drill_tarball" >/dev/null 2>&1 \
-       && [ -f "$drill_tarball" ]; then
+    drill_asked="$APP/backups/verify-rollback-drill.tar.gz"
+    drill_tarball=""
+    rm -f "$drill_asked" "${drill_asked%.tar.gz}-incomplete.tar.gz" "$APP/logs/drill-name"
+    # The backup says the name it used: it ends -incomplete.tar.gz if the server had lost files.
+    if "$APP/scripts/mb_backup.sh" --staging-only "$drill_asked" "$APP/logs/drill-name" >/dev/null 2>&1 \
+       && drill_tarball="$(cat "$APP/logs/drill-name")" && [ -f "$drill_tarball" ]; then
         # A drill that only proves restore.sh EXITS 0 proves the privileges, not
         # the rollback. Real rollback runs after a failed migration has already
         # changed the database, and the thing that matters is that those changes
@@ -385,7 +387,7 @@ Client.objects.filter(name='$sentinel').delete()
     else
         bad "could not build a drill snapshot, so rollback is UNVERIFIED on this box"
     fi
-    rm -f "$drill_tarball"
+    rm -f "$drill_asked" "${drill_asked%.tar.gz}-incomplete.tar.gz" "$APP/logs/drill-name"
 fi
 
 head_ "In-app Update actually runs, end to end"

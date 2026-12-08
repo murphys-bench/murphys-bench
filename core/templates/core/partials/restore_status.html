@@ -8,10 +8,10 @@ gunicorn is back.
 {% load mb_tabler %}
 <div id="restore-status" {% if restore_running %}hx-get="{% url 'core:restore_status' %}" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
     {% if restore_running %}
-    <div class="alert alert-warning d-flex align-items-center gap-2"><span class="spinner-border spinner-border-sm"></span><span>Restore in progress{% if restore_status.message %}: {{ restore_status.message }}{% endif %}. Murphy's Bench stops and restarts during this, so this page may briefly fail to load. It picks up again on its own.</span></div>
+    <div class="alert alert-warning d-flex align-items-center gap-2"><span class="spinner-border spinner-border-sm"></span><span>Restore running</span></div>
     {% elif restore_status.state == 'succeeded' %}
-    <div class="alert d-block alert-success">Restore succeeded{% if restore_status.at %} ({{ restore_status.at|shop_time }}){% endif %}. {% if restore_status.message %}{{ restore_status.message }}.{% endif %} Check that your data looks right, then delete the pre-restore copy under <code>backups/</code>.</div>
+    <div class="alert d-block alert-success">Restore succeeded{% if restore_status.at %} ({{ restore_status.at|shop_time }}){% endif %}</div>
     {% elif restore_status.state == 'failed' %}
-    <div class="alert d-block alert-danger">Restore <strong>failed</strong>{% if restore_status.at %} ({{ restore_status.at|shop_time }}){% endif %}. {% if restore_status.message %}{{ restore_status.message }}{% endif %}<div class="mt-2">Your data before the attempt was copied to <code>backups/pre-restore-&lt;timestamp&gt;/</code> first, so nothing is lost. Recovering from that copy is a command-line step.</div></div>
+    <div class="alert d-block alert-danger">Restore failed{% if restore_status.at %} ({{ restore_status.at|shop_time }}){% endif %}</div>
     {% endif %}
 </div>

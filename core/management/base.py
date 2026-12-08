@@ -1,14 +1,57 @@
-"""Base for MB's management commands: runs them on the shop's clock.
+"""Base for MB's management commands: runs them on the shop's clock, and never during a
+restore.
 
-Pages get the shop's time zone from ShopTimeZoneMiddleware. Commands never pass
-through middleware, and the timers run several of them all day, so without this the
-inbound email job would date things by .env while the screens go by Settings."""
-from django.core.management.base import BaseCommand
+Pages get the shop's time zone from ShopTimeZoneMiddleware. Commands never pass through
+middleware, and the timers run several of them all day, so without this the inbound
+email job would date things by .env while the screens go by Settings."""
+import fcntl
+import os
+import time
+from contextlib import contextmanager
 
+from django.conf import settings
+from django.core.management.base import BaseCommand, CommandError
+
+from core import restore_swap
 from core.shop_time import on_shop_time
+
+RESTORE_WAIT = 15 * 60  # seconds
+
+
+@contextmanager
+def not_during_a_restore():
+    """Hold a shared lock that a restore (core/restore.py) needs to itself before it copies and
+    replaces the database. Stopping the web app doesn't stop the timers, and one that has
+    the database open across the swap writes to a file that is no longer there."""
+    try:
+        fd = os.open(settings.MAINTENANCE_LOCK_PATH, os.O_RDONLY | os.O_CREAT, 0o664)
+    except OSError as exc:
+        # Not run without it: the next timer run tries again, and a write in the middle of a
+        # restore can't be taken back.
+        raise CommandError(f'Could not open {settings.MAINTENANCE_LOCK_PATH} ({exc.strerror}), so this cannot '
+                           'tell whether a restore is running. Not starting. That file should belong to the '
+                           "user Murphy's Bench runs as.") from exc
+    try:
+        end = time.monotonic() + RESTORE_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise CommandError('A restore has been running for 15 minutes. Not starting.') from None
+                time.sleep(0.5)
+        # A restore that was interrupted, possibly while this command waited: looked at with the
+        # lock held, so none can be replacing the data meanwhile.
+        why = restore_swap.refusal(settings.BASE_DIR)
+        if why:
+            raise CommandError(why)
+        yield
+    finally:
+        os.close(fd)
 
 
 class ShopTimeCommand(BaseCommand):
     def execute(self, *args, **options):
-        with on_shop_time():
+        with not_during_a_restore(), on_shop_time():
             return super().execute(*args, **options)
