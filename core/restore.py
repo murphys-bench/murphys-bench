@@ -424,7 +424,7 @@ def run(argv):
 
     def stop(signum, frame):
         raise Interrupted()
-    work, marked, stopping, replacing, from_update, jobs, again = None, False, False, False, False, None, ''
+    work, marked, stopping, replacing, from_update, jobs, again, before = None, False, False, False, False, None, '', None
     try:
         opts = _parse(argv)
         if not Path(opts['archive']).is_file():
