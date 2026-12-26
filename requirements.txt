@@ -40,7 +40,7 @@ cryptography==50.0.0
     #   django-encrypted-model-fields
 cssselect2==0.9.0
     # via weasyprint
-django==5.2.17
+django==5.2.20
     # via
     #   -r requirements.in
     #   django-auditlog
@@ -160,7 +160,7 @@ s3transfer==0.16.1
     # via boto3
 six==1.17.0
     # via python-dateutil
-sqlparse==0.6.0
+sqlparse==0.6.1
     # via django
 tinycss2==1.5.1
     # via

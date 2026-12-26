@@ -8,6 +8,13 @@ New work accumulates under **Unreleased** as it lands on `main` (each fix its ow
 verified on mb-test). When a batch is ready for production, it's cut as one version tag —
 the Unreleased entries move under that version and prod gets a single update.
 
+## Unreleased
+
+### Security
+
+- Django 5.2.17 to 5.2.20 (15 advisories disclosed since October 2026). One could let a malformed web request slow MB down without a login.
+- sqlparse 0.6.0 to 0.6.1 (CVE-2026-112307). MB does not use the affected feature.
+
 ## v0.20.0 — 2026-12-07
 
 Shop time zone release: dates, Reports and logs follow the shop's own time zone, set in Settings > Company.
