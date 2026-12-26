@@ -42,7 +42,11 @@ jobs:
       - name: CVE gate (pip-audit)
         run: |
           pip install pip-audit
-          pip-audit -r requirements.txt
+          # TEMPORARY exception, one alert only: Pillow CVE-2026-137940 (a crash in
+          # ImageMath, which MB does not use). No fixed Pillow release exists as of
+          # Dec 26 2026. When one ships: bump Pillow in requirements.in and delete
+          # this flag here AND in ci.yml. Every other alert still fails.
+          pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
 
       - name: Open an issue on failure
         if: failure()
