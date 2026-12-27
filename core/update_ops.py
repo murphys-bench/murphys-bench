@@ -295,7 +295,8 @@ def request_update() -> bool:
     """Queue an update to the latest release. Writes a status marker and the empty
     trigger file the systemd .path unit watches. Refuses (returns False) if a run
     is already queued or running — prevents a double-trigger."""
-    if is_running():
+    from . import restore_ops
+    if is_running() or restore_ops.operation_running():
         return False
     logs = _logs_dir()
     logs.mkdir(parents=True, exist_ok=True)

@@ -161,8 +161,9 @@ bad release self-heals to the last good state instead of leaving the box broken.
 
 > Rolling back restores `protected/` + `media/` from the pre-update snapshot too,
 > so any file written during the brief mid-deploy failure window is discarded —
-> that's the intended "revert to last stable." Each rollback also leaves a
-> `backups/pre-restore-<ts>/` safety copy (harmless; prune when convenient).
+> that's the intended "revert to last stable." A restore keeps no copy of what it
+> replaces. If it says "Restore failed", see "When it says Restore failed" in
+> `docs/bookstack/05-backup-and-disaster-recovery.md`.
 
 ## In-app updates (Settings → Maintenance → Software updates)
 

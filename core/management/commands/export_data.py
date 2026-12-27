@@ -134,10 +134,12 @@ class Command(ShopTimeCommand):
             self._write_readme(stage, ts, exported, total_rows,
                                opts['include_secrets'], media_note)
 
-            # 'x': an export that is already there is somebody's, whatever it is called.
-            with tarfile.open(archive, 'x:gz') as tar:
+            # 'x': an export that is already there is somebody's, whatever it is called. The file
+            # first, so that it is ours the moment it exists.
+            with open(archive, 'xb') as raw:
                 ours = True
-                tar.add(stage, arcname=f'mb-export-{ts}')
+                with tarfile.open(fileobj=raw, mode='w:gz') as tar:
+                    tar.add(stage, arcname=f'mb-export-{ts}')
 
             # Verify the archive is readable before declaring success.
             with tarfile.open(archive, 'r:gz') as tar:

@@ -81,6 +81,9 @@ backups/
 # rclone binary + B2 credentials + retired scripts (added Jun 22)
 bin/
 .rclone.conf
+# A restore's own folders, while it runs and (if backups/ is another disk) what it replaced
+/.restore-*/
+/pre-restore-*/
 scripts/*.retired-*
 inbound_fetch.lock
 

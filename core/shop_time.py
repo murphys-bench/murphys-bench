@@ -185,7 +185,10 @@ def server_log(text):
                 stamp = datetime.strptime(match[1], '%Y-%m-%d %H:%M:%S').replace(tzinfo=server)
         except ValueError:
             return match[0]
-        return f'{timezone.localtime(stamp):%Y-%m-%d %H:%M:%S}'
+        shown = timezone.localtime(stamp)
+        # In the hour that comes twice, the time alone does not say which.
+        twice = shown.replace(fold=0).utcoffset() != shown.replace(fold=1).utcoffset()
+        return f'{shown:%Y-%m-%d %H:%M:%S}' + (f' {shown:%z}' if twice else '')
     return _LOG_STAMP.sub(moved, text)
 
 

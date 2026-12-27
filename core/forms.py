@@ -850,21 +850,10 @@ class InboundEmailSettingsForm(SiteSettingsForm):
 class AttachmentSettingsForm(SiteSettingsForm):
     class Meta:
         model = SiteSettings
-        fields = [
-            'max_attachment_size_mb', 'blocked_extensions', 'storage_backend',
-            'local_storage_path', 's3_bucket_name', 's3_access_key', 's3_secret_key',
-            's3_endpoint_url', 's3_region',
-        ]
+        fields = ['max_attachment_size_mb', 'blocked_extensions']
         widgets = {
             'max_attachment_size_mb': forms.NumberInput(attrs={'class': _SS_INPUT}),
             'blocked_extensions': forms.TextInput(attrs={'class': _SS_INPUT}),
-            'storage_backend': forms.Select(attrs={'class': _SS_SELECT}),
-            'local_storage_path': forms.TextInput(attrs={'class': _SS_INPUT}),
-            's3_bucket_name': forms.TextInput(attrs={'class': _SS_INPUT}),
-            's3_access_key': forms.TextInput(attrs={'class': _SS_INPUT}),
-            's3_secret_key': forms.PasswordInput(attrs={'class': _SS_INPUT}, render_value=True),
-            's3_endpoint_url': forms.TextInput(attrs={'class': _SS_INPUT, 'placeholder': 'https://s3.us-west-001.backblazeb2.com'}),
-            's3_region': forms.TextInput(attrs={'class': _SS_INPUT}),
         }
 
 

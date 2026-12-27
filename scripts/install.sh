@@ -167,6 +167,24 @@ if [ ! -f manage.py ]; then
     scripts/install.sh"
 fi
 
+# A restore that was interrupted: nothing here is made or touched until it is run again. Looked for before any
+# setup, with or without flock, and again under the lock (CodeRabbit on #128).
+interrupted_restore() {
+    [ -e logs/restore-in-progress ] || return 0
+    fail "restore failed"
+}
+interrupted_restore
+
+# One install, update or restore at a time: re-running this on a live shop migrates its database.
+if command -v flock >/dev/null; then
+    mkdir -p logs
+    [ -e logs/operation.lock ] || : > logs/operation.lock
+    exec 7<logs/operation.lock
+    flock -n 7 || fail "an update or a restore is running. Nothing was changed. Try again when it has finished."
+    OPLOCK=1
+    interrupted_restore
+fi
+
 # 0) Preflight.
 command -v git >/dev/null || fail "git not installed"
 if [ "$SKIP_APT" = 0 ]; then
@@ -252,6 +270,8 @@ fi
 log "installing Python dependencies..."
 "$VENV/pip" install --upgrade -q pip || fail "pip self-upgrade failed"
 "$VENV/pip" install -q -r requirements.txt || fail "pip install -r requirements.txt failed"
+# A restore that was interrupted: nothing here is made or touched until it is run again.
+interrupted_restore
 
 # 4) Runtime directories the app writes to (logs/ is required at startup).
 mkdir -p logs media protected backups

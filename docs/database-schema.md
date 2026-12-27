@@ -717,13 +717,6 @@ _Singleton — site-wide configuration editable from admin._
 | id | BigAutoField | PK, blank |
 | max_attachment_size_mb | IntegerField |  |
 | blocked_extensions | TextField |  |
-| storage_backend | CharField | choices: local/s3 |
-| local_storage_path | CharField | blank |
-| s3_bucket_name | CharField | blank |
-| s3_access_key | CharField | blank |
-| s3_secret_key | TextField | blank, 🔒 encrypted |
-| s3_endpoint_url | CharField | blank |
-| s3_region | CharField | blank |
 | email_enabled | BooleanField |  |
 | email_host | CharField | blank |
 | email_port | IntegerField |  |
