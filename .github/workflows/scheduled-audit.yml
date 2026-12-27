@@ -40,26 +40,34 @@ jobs:
           pip install -r requirements.txt
 
       - name: CVE gate (pip-audit)
+        id: audit
+        # Skips nothing. audit_policy.py decides whether each finding is an
+        # accepted exception, and fails once the audit lists a fix or the review
+        # day comes.
         run: |
-          pip install pip-audit
-          # TEMPORARY exception, one alert only: Pillow CVE-2026-137940 (a crash in
-          # ImageMath, which MB does not use). No fixed Pillow release exists as of
-          # Dec 26 2026. When one ships: bump Pillow in requirements.in and delete
-          # this flag here AND in ci.yml. Every other alert still fails.
-          pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
+          # Same version as ci.yml. audit_policy.py reads this version's report.
+          pip install pip-audit==2.10.1
+          code=0
+          pip-audit -r requirements.txt -f json -o audit-report.json || code=$?
+          python .github/scripts/audit_policy.py --report audit-report.json \
+            --requirements requirements.txt --audit-exit "$code"
 
       - name: Open an issue on failure
         if: failure()
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
+        env:
+          REASONS: ${{ steps.audit.outputs.reasons }}
         with:
           script: |
             const title = `Scheduled dependency audit failed — ${new Date().toISOString().slice(0, 10)}`;
             const body = [
-              'The weekly pip-audit run found a known vulnerability in a pinned dependency.',
+              'The weekly dependency audit needs attention.',
+              '',
+              process.env.REASONS || 'It stopped before it could report a reason. The failed run has the details.',
               '',
               `See the failed run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               '',
-              'Fix: requirements.txt is generated. Change the pin in requirements.in, regenerate requirements.txt with pip-compile (the command is in the header of requirements.in), run the test suite, and ship it as a normal PR.',
+              'To update a package: requirements.txt is generated. Change the pin in requirements.in, regenerate requirements.txt with pip-compile (the command is in the header of requirements.in), run the test suite, and ship it as a normal PR.',
             ].join('\n');
             await github.rest.issues.create({
               owner: context.repo.owner,
