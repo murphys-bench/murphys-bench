@@ -42,9 +42,11 @@ jobs:
       - name: CVE gate (pip-audit)
         id: audit
         # Skips nothing. audit_policy.py decides whether each finding is an
-        # accepted exception, and fails once a fix ships or the review date passes.
+        # accepted exception, and fails once the audit lists a fix or the review
+        # day comes.
         run: |
-          pip install pip-audit
+          # Same version as ci.yml. audit_policy.py reads this version's report.
+          pip install pip-audit==2.10.1
           code=0
           pip-audit -r requirements.txt -f json -o audit-report.json || code=$?
           python .github/scripts/audit_policy.py --report audit-report.json \
