@@ -9,7 +9,7 @@
 # then run the test suite and ship the change as a normal PR.
 
 # Core
-Django==5.2.17          # 5.2 LTS (security support to Apr 2028); 4.2 LTS went EOL Apr 2026
+Django==5.2.20          # 5.2 LTS (security support to Apr 2028); 4.2 LTS went EOL Apr 2026
 python-decouple==3.8
 gunicorn==26.0.0
 
