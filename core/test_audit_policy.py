@@ -1,8 +1,10 @@
 """The weekly dependency audit's rules: .github/scripts/audit_policy.py."""
+import argparse
 import copy
 import datetime
 import importlib.util
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -137,11 +139,25 @@ def test_command_line_writes_the_reasons_for_the_issue(tmp_path, monkeypatch):
     assert 'could not be read' in out.read_text()
 
 
+def skipped_alerts(workflow):
+    """Alerts skipped by the pip-audit commands a workflow runs. Comments don't count."""
+    text = (ROOT / '.github' / 'workflows' / workflow).read_text()
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith('#')]
+    commands = [shlex.split(line, comments=True)
+                for line in '\n'.join(lines).replace('\\\n', ' ').splitlines()
+                if line.strip().startswith('pip-audit ')]
+    assert commands, f'no pip-audit command found in {workflow}'
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--ignore-vuln', action='append', default=[])
+    return {alert for command in commands for alert in parser.parse_known_args(command)[0].ignore_vuln}
+
+
 def test_ci_skips_exactly_the_listed_exceptions():
-    ci = (ROOT / '.github/workflows/ci.yml').read_text()
-    assert set(re.findall(r'--ignore-vuln[ =](\S+)', ci)) == {e['id'] for e in policy.EXCEPTIONS}
-    weekly = (ROOT / '.github/workflows/scheduled-audit.yml').read_text()
-    assert '--ignore-vuln' not in weekly
+    assert skipped_alerts('ci.yml') == {e['id'] for e in policy.EXCEPTIONS}
+
+
+def test_weekly_audit_skips_nothing():
+    assert skipped_alerts('scheduled-audit.yml') == set()
 
 
 def test_every_requirement_line_is_read():
