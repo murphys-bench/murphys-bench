@@ -12,8 +12,8 @@ the Unreleased entries move under that version and prod gets a single update.
 
 ### Security
 
-- Django 5.2.17 to 5.2.20 (15 advisories disclosed since October 2026). One could let a malformed web request slow MB down without a login.
-- sqlparse 0.6.0 to 0.6.1 (CVE-2026-112307). MB does not use the affected feature.
+- Updated Django from 5.2.17 to 5.2.20. The security fixes include one for malformed web requests that could slow MB down without a login.
+- Updated sqlparse from 0.6.0 to 0.6.1 (CVE-2026-112307). MB does not use the affected feature.
 
 ## v0.20.0 — 2026-12-07
 
